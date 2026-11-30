@@ -103,7 +103,9 @@ app.use('/api/grades', gradeRouter);
 app.use('/api/daily-plant-log', dailyPlantLogRouter);
 app.use('/api/raw-material-consumption', rawMaterialConsumptionRouter);
 app.use('/api/machine-qc', machineQcRouter);
+app.use('/api/api/machine-qc', machineQcRouter);
 app.use('/api/grinder', grinderRouter);
+app.use('/api/api/grinder', grinderRouter);
 
 // Start IoT Scale Listener (TCP Server)
 const IOT_SCALE_PORT = Number(process.env.IOT_SCALE_PORT) || 9000;
