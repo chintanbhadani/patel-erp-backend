@@ -904,4 +904,121 @@ model DailyAncillaryEntry {
   jaliStockNos      Int            @default(0)
 }
 
+model RawMaterialFeedingLog {
+  id              String                    @id @default(uuid())
+  date            DateTime
+  shift           Shift                     @default(DAY)
+  machineNo       String
+  machineLetter   String                    @default("A")
+  productName     String?
+  batchNo         String?
+  strapSize       String?
+  supervisorName  String?
+  remarks         String?
+  totalFeedingKg  Decimal                   @default(0) @db.Decimal(12, 2)
+
+  items           RawMaterialFeedingItem[]
+
+  createdAt       DateTime                  @default(now())
+  updatedAt       DateTime                  @updatedAt
+
+  @@index([date])
+  @@index([machineLetter])
+  @@index([date, machineLetter, shift])
+}
+
+model RawMaterialFeedingItem {
+  id              String                    @id @default(uuid())
+  feedingLogId    String
+  feedingLog      RawMaterialFeedingLog     @relation(fields: [feedingLogId], references: [id], onDelete: Cascade)
+  gradeCode       String
+  materialName    String
+  lotNo           String?
+  bagCount        Int                       @default(0)
+  weightPerBagKg  Decimal                   @default(35.00) @db.Decimal(10, 2)
+  totalWeightKg   Decimal                   @default(0) @db.Decimal(10, 2)
+
+  createdAt       DateTime                  @default(now())
+  updatedAt       DateTime                  @updatedAt
+
+  @@index([feedingLogId])
+  @@index([gradeCode])
+}
+
+model MachineQcReport {
+  id              String             @id @default(uuid())
+  date            DateTime
+  shift           Shift              @default(DAY)
+  machineNo       String
+  machineLetter   String             @default("A")
+  productName     String?
+  batchNo         String?
+  strapSize       String?
+  color           String?
+  operatorName    String?
+  inspectorName   String?
+  weightKg        Decimal?           @db.Decimal(10, 2)
+  surfaceType     String?            @default("Plain") // Plain or Embossed
+  status          String             @default("PASSED") // PASSED, CONDITIONAL, REJECTED
+  remarks         String?
+
+  readings        MachineQcReading[]
+
+  createdAt       DateTime           @default(now())
+  updatedAt       DateTime           @updatedAt
+
+  @@index([date])
+  @@index([machineLetter])
+  @@index([date, machineLetter, shift])
+  @@index([batchNo])
+}
+
+model MachineQcReading {
+  id              String             @id @default(uuid())
+  qcReportId      String
+  qcReport        MachineQcReport    @relation(fields: [qcReportId], references: [id], onDelete: Cascade)
+  strapLine       String             @default("1ST") // 1ST, 2ND, 3RD, 4TH
+  timeSlot        String             // e.g. "08:30", "10:30", "12:30", "02:30", "04:30", "06:30", "08:30"
+  thicknessMm     Decimal?           @db.Decimal(6, 2) // e.g. 1.00
+  widthMm         Decimal?           @db.Decimal(6, 2) // e.g. 19.00
+  gpm             Decimal?           @db.Decimal(6, 2) // e.g. 25.34 (Grams per Meter)
+  splitTest       String?            // e.g. "8/0", "9/0", "10/1"
+  tensileStrength Decimal?           @db.Decimal(8, 2) // e.g. 790.00
+  peakLoad        Decimal?           @db.Decimal(8, 2) // e.g. 790.00
+  elongationPct   Decimal?           @db.Decimal(6, 2) // e.g. 80.00 (%)
+  remarks         String?
+
+  createdAt       DateTime           @default(now())
+  updatedAt       DateTime           @updatedAt
+
+  @@index([qcReportId])
+  @@index([strapLine])
+  @@index([timeSlot])
+}
+
+model GrinderLogEntry {
+  id              String    @id @default(uuid())
+  date            DateTime
+  vendorOrTitle   String    @default("GRINDER FLAKES")
+  sno             Int?
+  bagCount        Int?
+  bagWeightKg     Decimal?  @default(25.0) @db.Decimal(8, 2)
+  totalKg         Decimal   @db.Decimal(10, 2) // Total ground flakes produced
+  bhukiKg         Decimal?  @db.Decimal(8, 2) // Bhuki / Dust
+  rooKg           Decimal?  @db.Decimal(8, 2) // Roo / Fluff
+  pavdarKg        Decimal?  @db.Decimal(8, 2) // Pavdar / Powder
+  wastePct        Decimal?  @db.Decimal(6, 2) // PERCENTA (% loss/waste)
+  plantWeightKg   Decimal?  @db.Decimal(10, 2) // PLANT WE (Weight fed into plant)
+  isOffDay        Boolean   @default(false)
+  remarks         String?
+  sourceBatch     String?
+
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  @@index([date])
+  @@index([vendorOrTitle])
+}
+
+
 

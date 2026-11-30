@@ -37,6 +37,9 @@ import coreRouter from './routes/core.routes';
 import dieRouter from './routes/die.routes';
 import gradeRouter from './routes/grade.routes';
 import dailyPlantLogRouter from './routes/dailyPlantLog.routes';
+import rawMaterialConsumptionRouter from './routes/rawMaterialConsumption.routes';
+import machineQcRouter from './routes/machineQc.routes';
+import grinderRouter from './routes/grinder.routes';
 import cron from 'node-cron';
 
 dotenv.config();
@@ -98,6 +101,9 @@ app.use('/api/cores', coreRouter);
 app.use('/api/dies', dieRouter);
 app.use('/api/grades', gradeRouter);
 app.use('/api/daily-plant-log', dailyPlantLogRouter);
+app.use('/api/raw-material-consumption', rawMaterialConsumptionRouter);
+app.use('/api/machine-qc', machineQcRouter);
+app.use('/api/grinder', grinderRouter);
 
 // Start IoT Scale Listener (TCP Server)
 const IOT_SCALE_PORT = Number(process.env.IOT_SCALE_PORT) || 9000;
