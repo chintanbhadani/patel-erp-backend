@@ -141,7 +141,7 @@ router.get('/', async (req: Request, res: Response) => {
       where.clientId = Number(clientId);
     }
     if (search) {
-      const q = String(search).trim();
+      const q = String(search).trim();  
       where.OR = [
         { id: { contains: q, mode: 'insensitive' } },
         { orderNumber: { contains: q, mode: 'insensitive' } },
@@ -194,6 +194,7 @@ router.get('/', async (req: Request, res: Response) => {
         consigneeDeliveryAddress: o.consigneeAddress || '',
         items: (o.items || []).map((it: any) => ({
           ...it,
+          status: (effectiveStatus !== 'Draft' && (!it.status || it.status === 'Draft' || it.status === 'Submitted')) ? 'Queued' : it.status,
           strapSizeLength: it.sizeLength || it.strapSizeLength || '',
           color: it.colour || it.color || 'Green',
           netWtOfArticles: it.netWtArticles ?? it.netWtOfArticles ?? 0,
@@ -268,6 +269,7 @@ router.get('/:id', async (req: Request, res: Response) => {
       mdApproval: order.managingDirector || '',
       items: (order.items || []).map((it: any) => ({
         ...it,
+        status: (effectiveStatus !== 'Draft' && (!it.status || it.status === 'Draft' || it.status === 'Submitted')) ? 'Queued' : it.status,
         strapSizeLength: it.sizeLength || it.strapSizeLength || '',
         color: it.colour || it.color || 'Green',
         netWtOfArticles: it.netWtArticles ?? it.netWtOfArticles ?? 0,
@@ -387,7 +389,9 @@ router.post('/', async (req: Request, res: Response) => {
             dieSelection: it.dieSelection || it.die || '',
             assignedMachine: (data.status === 'Draft' || !data.status) ? null : (normalizeMachineCode(it.assignedMachine || data.assignedMachine) || 'EXT-01'),
             priority: it.priority || 'Normal',
-            status: (data.status === 'Draft' || !data.status) ? 'Draft' : (it.status || 'Queued'),
+            status: (data.status === 'Draft' || !data.status)
+              ? 'Draft'
+              : (!it.status || it.status === 'Draft' || it.status === 'Submitted' ? 'Queued' : it.status),
             completionPercentage: it.completionPercentage !== undefined ? parseFloat(it.completionPercentage) : 0,
             sequenceOrder: it.sequenceOrder ? parseInt(it.sequenceOrder, 10) : index + 1,
             noOfArticles: it.noOfArticles ? parseInt(it.noOfArticles, 10) : 0,
@@ -580,7 +584,9 @@ router.put('/:id', async (req: Request, res: Response) => {
           dieSelection: it.dieSelection || it.die || '',
           assignedMachine: isDraft ? null : (normalizeMachineCode(it.assignedMachine || resolvedMachine) || 'EXT-01'),
           priority: it.priority || 'Normal',
-          status: isDraft ? 'Draft' : (it.status || 'Queued'),
+          status: isDraft
+            ? 'Draft'
+            : (!it.status || it.status === 'Draft' || it.status === 'Submitted' ? 'Queued' : it.status),
           completionPercentage: it.completionPercentage !== undefined ? parseFloat(it.completionPercentage) : 0,
           sequenceOrder: it.sequenceOrder ? parseInt(it.sequenceOrder, 10) : index + 1,
           noOfArticles: it.noOfArticles ? parseInt(it.noOfArticles, 10) : 0,
@@ -738,7 +744,9 @@ router.patch('/items/:itemId', async (req: Request, res: Response) => {
         else if (anyQueued) parentStatus = 'In Queue';
 
         const parentUpdate: any = { status: parentStatus };
-        if (assignedMachine) parentUpdate.assignedMachine = String(assignedMachine);
+        if (assignedMachine && orderItems.length <= 1) {
+          parentUpdate.assignedMachine = normalizeMachineCode(String(assignedMachine));
+        }
 
         await prisma.productionOrder.update({
           where: { id: existingItem.productionOrderId },
@@ -807,6 +815,70 @@ router.patch('/items/:itemId', async (req: Request, res: Response) => {
   }
 });
 
+/**
+ * Resolve linked Product record for a ProductionOrderItem.
+ * Strictly prioritizes exact SKU match before checking O/0 fallbacks, name, or dimensions.
+ */
+async function findProductForOrderItem(dbClient: any, item: any) {
+  let product: any = null;
+  const descText = `${item.sizeLength || ''} ${item.dieSelection || ''}`;
+  const skuMatch = descText.match(/\[([A-Za-z0-9_-]+)\]/);
+  const candidateSku = skuMatch ? skuMatch[1].trim() : null;
+
+  if (candidateSku) {
+    // 1. Exact SKU match first
+    product = await dbClient.product.findFirst({
+      where: { sku: { equals: candidateSku, mode: 'insensitive' } },
+      include: { unit: true }
+    });
+
+    // 2. Fallback O <-> 0 only if exact SKU doesn't exist
+    if (!product) {
+      const altZero = candidateSku.replace(/O/g, '0');
+      const altOh = candidateSku.replace(/0/g, 'O');
+      product = await dbClient.product.findFirst({
+        where: {
+          OR: [
+            { sku: { equals: altZero, mode: 'insensitive' } },
+            { sku: { equals: altOh, mode: 'insensitive' } }
+          ]
+        },
+        include: { unit: true }
+      });
+    }
+  }
+
+  // 3. Match by exact or partial name
+  if (!product && item.sizeLength) {
+    const cleanName = item.sizeLength.replace(/\[.*?\]\s*\|\s*/, '').split('|')[0].trim();
+    if (cleanName) {
+      product = await dbClient.product.findFirst({
+        where: {
+          OR: [
+            { name: { equals: cleanName, mode: 'insensitive' } },
+            { sku: { equals: cleanName, mode: 'insensitive' } }
+          ]
+        },
+        include: { unit: true }
+      });
+    }
+  }
+
+  // 4. Match by dimensions (finished goods)
+  if (!product && (item.width || item.thickness)) {
+    product = await dbClient.product.findFirst({
+      where: {
+        partOf: 'FINISHED GOODS',
+        ...(item.width ? { rollWidth: item.width } : {}),
+        ...(item.thickness ? { thickness: item.thickness } : {})
+      },
+      include: { unit: true }
+    });
+  }
+
+  return { product, candidateSku };
+}
+
 // POST Transfer Finished Production Item to Stock (Bin Report & Stock Ledger)
 router.post('/items/:itemId/post-to-stock', async (req: Request, res: Response) => {
   try {
@@ -815,8 +887,8 @@ router.post('/items/:itemId/post-to-stock', async (req: Request, res: Response) 
       actualQty, 
       actualWeightKg, 
       targetBin = 'D-31', 
-      notes, 
-      forceReprompt = false 
+      notes,
+      valuationRate
     } = req.body;
 
     // 1. Locate Item
@@ -853,61 +925,21 @@ router.post('/items/:itemId/post-to-stock', async (req: Request, res: Response) 
       return res.status(404).json({ error: `Production item not found for ID ${itemId}` });
     }
 
-    if (item.isStockPosted && !forceReprompt) {
+    // Strict anti-duplicate guard: never allow posting twice without explicit Reopen/Revert first
+    if (item.isStockPosted || item.stockEntryId) {
       return res.status(400).json({ 
-        error: `Stock has already been posted for this item on ${item.stockPostedAt?.toLocaleString() || 'earlier date'}.`,
+        error: `Stock has already been posted for this item${item.stockPostedAt ? ` on ${item.stockPostedAt.toLocaleString()}` : ''}. Cannot add multiple times.`,
         alreadyPosted: true,
         item
       });
     }
 
-    const qtyToPost = Math.round(Number(actualQty) || Number(item.quantity) || Number(item.noOfArticles) || 1);
-    if (qtyToPost <= 0) {
-      return res.status(400).json({ error: 'Quantity to post must be greater than zero.' });
-    }
+    // 2. Resolve Product in Product table (exact SKU first)
+    let { product, candidateSku } = await findProductForOrderItem(prisma, item);
 
-    // 2. Resolve Product in Product table
-    let product: any = null;
-    const descText = `${item.sizeLength || ''} ${item.dieSelection || ''}`;
-    const skuMatch = descText.match(/\[([A-Za-z0-9_-]+)\]/);
-    const candidateSku = skuMatch ? skuMatch[1].trim() : null;
-
-    if (candidateSku) {
-      product = await prisma.product.findFirst({
-        where: {
-          OR: [
-            { sku: { equals: candidateSku, mode: 'insensitive' } },
-            { sku: { equals: candidateSku.replace(/O/g, '0'), mode: 'insensitive' } },
-            { sku: { equals: candidateSku.replace(/0/g, 'O'), mode: 'insensitive' } }
-          ]
-        }
-      });
-    }
-
-    // Match by exact or partial name
-    if (!product && item.sizeLength) {
-      const cleanName = item.sizeLength.replace(/\[.*?\]\s*\|\s*/, '').trim();
-      product = await prisma.product.findFirst({
-        where: {
-          OR: [
-            { name: { equals: cleanName, mode: 'insensitive' } },
-            { name: { contains: cleanName, mode: 'insensitive' } },
-            { sku: { equals: cleanName, mode: 'insensitive' } }
-          ]
-        }
-      });
-    }
-
-    // Match by dimensions
-    if (!product && (item.width || item.thickness)) {
-      product = await prisma.product.findFirst({
-        where: {
-          partOf: 'FINISHED GOODS',
-          ...(item.width ? { rollWidth: item.width } : {}),
-          ...(item.thickness ? { thickness: item.thickness } : {})
-        }
-      });
-    }
+    // Resolve unit rate in INR (₹)
+    const rawRate = Number(valuationRate);
+    let unitRateInr = !isNaN(rawRate) && rawRate > 0 ? rawRate : 0;
 
     // Auto-create Product if not yet in Product Master
     if (!product) {
@@ -916,9 +948,10 @@ router.post('/items/:itemId/post-to-stock', async (req: Request, res: Response) 
         where: { name: { contains: 'STRAP', mode: 'insensitive' } }
       });
       const pcsUnit = await prisma.unit.findFirst({
-        where: { name: { in: ['Roll', 'Rolls', 'Nos', 'NOS', 'Pcs'] } }
+        where: { name: { in: ['kg', 'Kg', 'KG', 'Roll', 'Rolls', 'Nos', 'NOS', 'Pcs'] } }
       });
 
+      const initialCost = unitRateInr > 0 ? unitRateInr : 120;
       product = await prisma.product.create({
         data: {
           sku: autoSku,
@@ -926,8 +959,9 @@ router.post('/items/:itemId/post-to-stock', async (req: Request, res: Response) 
           partOf: 'FINISHED GOODS',
           subPartOf: 'WORKSHOP',
           quantity: 0,
-          cost_price: 120,
-          selling_price: 150,
+          cost_price: initialCost,
+          selling_price: Math.max(initialCost, 150),
+          valuationRate: initialCost,
           min_stock: 20,
           location: targetBin || 'D-31',
           categoryId: petCategory?.id || null,
@@ -940,16 +974,54 @@ router.post('/items/:itemId/post-to-stock', async (req: Request, res: Response) 
           rollSurface: item.surface || 'Roll Emboss',
           color: item.colour || 'Green',
           rollWeight: item.netWtArticles || 10
-        }
+        },
+        include: { unit: true }
       });
     }
 
-    // 3. Post to StockLedger & update Product Quantity within transaction
+    // Determine quantity to post matching Product Master UOM (KG vs Roll/Pcs)
+    const productUom = String(product.unit?.name || '').trim().toLowerCase();
+    const isKgProduct = productUom === 'kg' || productUom === 'kgs';
+    const qtyToPost = isKgProduct
+      ? Math.round(Number(actualWeightKg) || Number(item.totalWt) || Number(actualQty) || Number(item.quantity) || 1)
+      : Math.round(Number(actualQty) || Number(item.quantity) || Number(item.noOfArticles) || 1);
+
+    if (qtyToPost <= 0) {
+      return res.status(400).json({ error: 'Quantity to post must be greater than zero.' });
+    }
+
+    if (unitRateInr <= 0) {
+      const existingVal = Number(product.valuationRate) || Number(product.cost_price) || 0;
+      if (existingVal > 0) {
+        unitRateInr = existingVal;
+      } else if (Number(item.ratePerUnit) > 0) {
+        const orderItemQty = Number(item.quantity) || Number(item.noOfArticles) || 0;
+        const orderItemWt = Number(item.totalWt) || 0;
+        unitRateInr = (isKgProduct && orderItemQty > 0 && orderItemWt > 0)
+          ? Number(((orderItemQty * Number(item.ratePerUnit)) / orderItemWt).toFixed(2))
+          : Number(item.ratePerUnit);
+      } else {
+        unitRateInr = 120; // Default INR rate fallback
+      }
+    }
+
+    const totalAddedValuationInr = Number((qtyToPost * unitRateInr).toFixed(2));
+
+    // 3. Post to StockLedger & update Product Quantity + Valuation atomically
     const finalLocation = targetBin || product.location || 'D-31';
     const poRef = item.productionOrder?.orderNumber || item.productionOrder?.id || `PO-${item.id.slice(0, 8)}`;
     const customer = item.productionOrder?.customerName || item.productionOrder?.client?.companyName || 'Customer';
 
     const result = await prisma.$transaction(async (tx) => {
+      // Atomic idempotency lock inside transaction
+      const lockRes = await tx.productionOrderItem.updateMany({
+        where: { id: item!.id, isStockPosted: false },
+        data: { isStockPosted: true }
+      });
+      if (lockRes.count === 0) {
+        throw new Error('Stock has already been posted for this production item. Cannot add multiple times.');
+      }
+
       // Calculate current running balance
       const balanceAgg: any = await tx.$queryRaw`
         SELECT COALESCE(SUM("quantityChange"), 0) AS balance_before
@@ -962,6 +1034,13 @@ router.post('/items/:itemId/post-to-stock', async (req: Request, res: Response) 
 
       const newRunningBalance = balanceBefore + qtyToPost;
 
+      // Weighted Average Cost (WAC) valuation in INR
+      const prevQty = Math.max(0, Number(balanceBefore) || 0);
+      const prevValRate = Number(product.valuationRate) || Number(product.cost_price) || unitRateInr;
+      const newValRate = (prevQty + qtyToPost) > 0
+        ? Number((((prevQty * prevValRate) + (qtyToPost * unitRateInr)) / (prevQty + qtyToPost)).toFixed(2))
+        : unitRateInr;
+
       // Create StockLedger entry
       const stockEntry = await tx.stockLedger.create({
         data: {
@@ -970,24 +1049,26 @@ router.post('/items/:itemId/post-to-stock', async (req: Request, res: Response) 
           type: 'MANUFACTURE',
           quantityChange: qtyToPost,
           runningBalance: newRunningBalance,
-          productionOrderId: item.productionOrderId,
+          productionOrderId: item!.productionOrderId,
           reference: poRef,
-          notes: notes || `Production completed on ${item.assignedMachine || 'Machine 1'} for ${customer}`
+          notes: `${notes || `Production completed on ${item!.assignedMachine || 'Machine 1'} for ${customer}`} (Item #${item!.srNo || 1} • Rate: ₹${unitRateInr.toLocaleString('en-IN')} • Value: ₹${totalAddedValuationInr.toLocaleString('en-IN')})`
         }
       });
 
-      // Update Product Stock & Location
+      // Update Product Stock, Location & INR Valuation Rate
       const updatedProduct = await tx.product.update({
         where: { id: product.id },
         data: {
           quantity: { increment: qtyToPost },
-          location: finalLocation
+          location: finalLocation,
+          valuationRate: newValRate,
+          ...(Number(product.cost_price) <= 0 ? { cost_price: unitRateInr } : {})
         }
       });
 
       // Update ProductionOrderItem
       const updatedItem = await tx.productionOrderItem.update({
-        where: { id: item.id },
+        where: { id: item!.id },
         data: {
           status: 'Completed',
           completionPercentage: 100,
@@ -1000,18 +1081,18 @@ router.post('/items/:itemId/post-to-stock', async (req: Request, res: Response) 
       });
 
       // Check if all items in the order are completed
-      if (item.productionOrder?.items) {
-        const otherItems = item.productionOrder.items.filter(it => it.id !== item.id);
+      if (item!.productionOrder?.items) {
+        const otherItems = item!.productionOrder.items.filter(it => it.id !== item!.id);
         const allCompleted = otherItems.every(it => it.status === 'Completed');
         if (allCompleted) {
           await tx.productionOrder.update({
-            where: { id: item.productionOrderId },
+            where: { id: item!.productionOrderId },
             data: { status: 'Completed' }
           });
         }
       }
 
-      return { stockEntry, updatedProduct, updatedItem };
+      return { stockEntry, updatedProduct, updatedItem, unitRateInr, totalAddedValuationInr, newValRate };
     });
 
     // Record activity log
@@ -1021,7 +1102,7 @@ router.post('/items/:itemId/post-to-stock', async (req: Request, res: Response) 
           entityType: 'ProductionOrderItem',
           entityId: item.id,
           action: 'Transferred finished goods to stock',
-          description: `Transferred ${qtyToPost} units of ${product.sku} to Bin ${finalLocation} (Stock Ledger ID: ${result.stockEntry.id})`
+          description: `Transferred ${qtyToPost} ${product.unit?.name || 'units'} of ${product.sku} to Bin ${finalLocation} (₹${totalAddedValuationInr.toLocaleString('en-IN')} @ ₹${unitRateInr}/unit • Stock Ledger ID: ${result.stockEntry.id})`
         }
       });
     } catch (e) {
@@ -1030,14 +1111,20 @@ router.post('/items/:itemId/post-to-stock', async (req: Request, res: Response) 
 
     res.json({
       success: true,
-      message: `Successfully transferred ${qtyToPost} units to Bin ${finalLocation} and recorded in Stock Ledger!`,
+      message: `Transferred ${qtyToPost} ${product.unit?.name || 'units'} (${product.sku}) to Bin ${finalLocation} — Stock Value ₹${totalAddedValuationInr.toLocaleString('en-IN')}!`,
       item: result.updatedItem,
       product: result.updatedProduct,
-      stockEntry: result.stockEntry
+      stockEntry: result.stockEntry,
+      valuation: {
+        unitRateInr: result.unitRateInr,
+        totalAddedValuationInr: result.totalAddedValuationInr,
+        newValuationRateInr: result.newValRate
+      }
     });
   } catch (error: any) {
     console.error('Error posting production item to stock:', error);
-    res.status(500).json({ error: error.message || 'Failed to post production item to stock' });
+    const isAlreadyPosted = String(error?.message || '').toLowerCase().includes('already been posted');
+    res.status(isAlreadyPosted ? 400 : 500).json({ error: error.message || 'Failed to post production item to stock', alreadyPosted: isAlreadyPosted });
   }
 });
 
@@ -1177,49 +1264,19 @@ router.post('/:id/dispatch-truck', async (req: Request, res: Response) => {
       const poRef = order.orderNumber || order.id;
 
       for (const item of items) {
-        const qtyToSubtract = Math.round(Number(item.actualProducedQty) || Number(item.quantity) || Number(item.noOfArticles) || 1);
+        // Find linked product (exact SKU match prioritized)
+        const { product } = await findProductForOrderItem(tx, item);
+
+        const productUom = String(product?.unit?.name || '').trim().toLowerCase();
+        const isKgProduct = productUom === 'kg' || productUom === 'kgs';
+        const qtyToSubtract = Math.round(
+          Number(item.actualProducedQty) ||
+          (isKgProduct ? Number(item.totalWt) : 0) ||
+          Number(item.quantity) ||
+          Number(item.noOfArticles) ||
+          1
+        );
         if (qtyToSubtract <= 0) continue;
-
-        // Find linked product
-        let product: any = null;
-        const descText = `${item.sizeLength || ''} ${item.dieSelection || ''}`;
-        const skuMatch = descText.match(/\[([A-Za-z0-9_-]+)\]/);
-        const candidateSku = skuMatch ? skuMatch[1].trim() : null;
-
-        if (candidateSku) {
-          product = await tx.product.findFirst({
-            where: {
-              OR: [
-                { sku: { equals: candidateSku, mode: 'insensitive' } },
-                { sku: { equals: candidateSku.replace(/O/g, '0'), mode: 'insensitive' } },
-                { sku: { equals: candidateSku.replace(/0/g, 'O'), mode: 'insensitive' } }
-              ]
-            }
-          });
-        }
-
-        if (!product && item.sizeLength) {
-          const cleanName = item.sizeLength.replace(/\[.*?\]\s*\|\s*/, '').trim();
-          product = await tx.product.findFirst({
-            where: {
-              OR: [
-                { name: { equals: cleanName, mode: 'insensitive' } },
-                { name: { contains: cleanName, mode: 'insensitive' } },
-                { sku: { equals: cleanName, mode: 'insensitive' } }
-              ]
-            }
-          });
-        }
-
-        if (!product && (item.width || item.thickness)) {
-          product = await tx.product.findFirst({
-            where: {
-              partOf: 'FINISHED GOODS',
-              ...(item.width ? { rollWidth: item.width } : {}),
-              ...(item.thickness ? { thickness: item.thickness } : {})
-            }
-          });
-        }
 
         if (product) {
           // Calculate current balance

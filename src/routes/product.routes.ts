@@ -18,6 +18,8 @@ async function calculateValuationsForProduct(product: any, ledgers: any[]) {
   
   let fifoQueue: {qty: number, price: number}[] = [];
 
+  const defaultValRate = Number(product.valuationRate || 0) || Number(product.cost_price || 0) || 0;
+
   for (const l of productLedgers) {
     if (l.type === 'PURCHASE' && l.invoice) {
       const item = l.invoice.items.find((i: any) => i.productId === product.id);
@@ -33,6 +35,14 @@ async function calculateValuationsForProduct(product: any, ledgers: any[]) {
         // FIFO
         fifoQueue.push({ qty, price });
       }
+    } else if (l.quantityChange > 0) {
+      // MANUFACTURE, OPENING_STOCK, STOCK_RECEIPT, GRN_RECEIPT, ADJUSTMENT (+)
+      const qty = Number(l.quantityChange);
+      const price = defaultValRate;
+      const newTotalValue = (wacQty * wacPrice) + (qty * price);
+      wacQty += qty;
+      wacPrice = wacQty > 0 ? newTotalValue / wacQty : price;
+      fifoQueue.push({ qty, price });
     } else if (l.type === 'SALES' || l.quantityChange < 0) {
       const qtyToDeduct = Math.abs(l.quantityChange);
       
@@ -388,22 +398,59 @@ router.get('/bin-report', async (req: Request, res: Response) => {
       }
     });
 
-    const dbBinItems = dbProducts.map(p => ({
-      id: p.id,
-      itemCode: p.sku,
-      itemName: p.name,
-      itemGroup: p.category?.name || 'GENERAL',
-      partOf: p.partOf || 'GENERAL',
-      subPartOf: p.subPartOf || 'GENERAL',
-      uom: p.unit?.name || 'Pcs',
-      actualQuantity: Number(p.quantity || 0),
-      warehouse: p.location || 'Main Store - NCL',
-      assignedTo: p.assignedTo || 'Administrator',
-      tags: p.tags || '',
-      rollWidth: p.rollWidth ?? (p as any).width ?? 0,
-      width: (p as any).width ?? p.rollWidth ?? 0,
-      thickness: p.thickness ?? 0
-    }));
+    const dbBinItems = dbProducts.map(p => {
+      const actualQuantity = Number(p.quantity || 0);
+      const valuationRate = Number(p.valuationRate || 0) || Number(p.cost_price || 0) || 0;
+      const stockValue = Number((actualQuantity * valuationRate).toFixed(2));
+      const uom = p.unit?.name || 'Pcs';
+      const uomLower = uom.trim().toLowerCase();
+      const rollWeight = Number(p.rollWeight || 0);
+      const isFinishedGood = String(p.partOf || '').toUpperCase().includes('FINISHED');
+      const isCutLength = isFinishedGood && (
+        String(p.name || '').toLowerCase().includes('cut') ||
+        String(p.subPartOf || '').toLowerCase().includes('cut')
+      );
+      const finishedType: 'ROLL' | 'CUT_LENGTH' | null = isFinishedGood
+        ? (isCutLength ? 'CUT_LENGTH' : 'ROLL')
+        : null;
+
+      let pcsQuantity: number | null = null;
+      let weightKg: number | null = null;
+      if (finishedType) {
+        if (uomLower === 'kg' || uomLower === 'kgs') {
+          weightKg = actualQuantity;
+          pcsQuantity = rollWeight > 0 ? Number((actualQuantity / rollWeight).toFixed(2)) : null;
+        } else {
+          pcsQuantity = actualQuantity;
+          weightKg = rollWeight > 0 ? Number((actualQuantity * rollWeight).toFixed(2)) : null;
+        }
+      }
+
+      return {
+        id: p.id,
+        itemCode: p.sku,
+        itemName: p.name,
+        itemGroup: p.category?.name || 'GENERAL',
+        partOf: p.partOf || 'GENERAL',
+        subPartOf: p.subPartOf || 'GENERAL',
+        uom,
+        actualQuantity,
+        rollWeight,
+        finishedType,
+        pcsQuantity,
+        weightKg,
+        valuationRate,
+        costPrice: Number(p.cost_price || 0),
+        sellingPrice: Number(p.selling_price || 0),
+        stockValue,
+        warehouse: p.location || 'Main Store - NCL',
+        assignedTo: p.assignedTo || 'Administrator',
+        tags: p.tags || '',
+        rollWidth: p.rollWidth ?? (p as any).width ?? 0,
+        width: (p as any).width ?? p.rollWidth ?? 0,
+        thickness: p.thickness ?? 0
+      };
+    });
 
     // Merge database items with sample items (avoiding duplicate SKUs)
     const existingSkus = new Set(dbBinItems.map(b => `${b.itemCode}_${b.warehouse}`));

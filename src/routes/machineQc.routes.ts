@@ -67,6 +67,49 @@ function parseDateRange(reqQuery: any): { rangeStart: Date; rangeEnd: Date; peri
   };
 }
 
+function parseTargetDims(strapSize?: string | null): { targetWidth: number; targetThick: number; targetGpm: number } {
+  const m = String(strapSize || '').match(/(\d+(?:\.\d+)?)\s*[xX*]\s*(\d+(?:\.\d+)?)/);
+  const targetWidth = m ? parseFloat(m[1]) : 19.0;
+  const targetThick = m ? parseFloat(m[2]) : 1.0;
+  // Standard nominal GPM scales cleanly (~1.3316 * width * thickness; 19x1.0 => 25.30)
+  const targetGpm = Number((targetWidth * targetThick * 1.3316).toFixed(2)) || 25.3;
+  return { targetWidth, targetThick, targetGpm };
+}
+
+function computeReadingAccuracyPct(
+  rd: { thicknessMm: any; widthMm: any; gpm: any; tensileStrength: any; splitTest: any },
+  targets: { targetWidth: number; targetThick: number; targetGpm: number }
+): number | null {
+  const scores: number[] = [];
+  if (rd.thicknessMm !== null && Number(rd.thicknessMm) > 0 && targets.targetThick > 0) {
+    const errPct = (Math.abs(Number(rd.thicknessMm) - targets.targetThick) / targets.targetThick) * 100;
+    scores.push(Math.max(0, 100 - errPct));
+  }
+  if (rd.widthMm !== null && Number(rd.widthMm) > 0 && targets.targetWidth > 0) {
+    const errPct = (Math.abs(Number(rd.widthMm) - targets.targetWidth) / targets.targetWidth) * 100;
+    scores.push(Math.max(0, 100 - errPct));
+  }
+  if (rd.gpm !== null && Number(rd.gpm) > 0 && targets.targetGpm > 0) {
+    const errPct = (Math.abs(Number(rd.gpm) - targets.targetGpm) / targets.targetGpm) * 100;
+    scores.push(Math.max(0, 100 - errPct));
+  }
+  if (rd.tensileStrength !== null && Number(rd.tensileStrength) > 0) {
+    const minTarget = 780;
+    const tVal = Number(rd.tensileStrength);
+    scores.push(tVal >= minTarget ? 100 : Math.max(0, (tVal / minTarget) * 100));
+  }
+  if (scores.length === 0) return null;
+  let avg = scores.reduce((a, b) => a + b, 0) / scores.length;
+
+  // Apply 2% deduction per split defect in "X/Y" when Y > 0
+  const splitParts = String(rd.splitTest || '').split('/');
+  const splitFail = splitParts.length === 2 ? parseInt(splitParts[1], 10) || 0 : 0;
+  if (splitFail > 0) {
+    avg = Math.max(0, avg - Math.min(10, splitFail * 2));
+  }
+  return Number(avg.toFixed(1));
+}
+
 /**
  * GET /api/machine-qc/analytics
  * Statistical aggregates of QC measurement reports across date range
@@ -109,6 +152,8 @@ router.get('/analytics', async (req: Request, res: Response) => {
     let countWidth = 0;
     let sumElongation = 0;
     let countElongation = 0;
+    let sumAccuracy = 0;
+    let countAccuracy = 0;
 
     let passedReportsCount = 0;
     const machineStats: Record<'A' | 'B' | 'C' | 'D', {
@@ -119,16 +164,19 @@ router.get('/analytics', async (req: Request, res: Response) => {
       countTensile: number;
       sumGpm: number;
       countGpm: number;
+      sumAccuracy: number;
+      countAccuracy: number;
     }> = {
-      A: { inspections: 0, readings: 0, passed: 0, sumTensile: 0, countTensile: 0, sumGpm: 0, countGpm: 0 },
-      B: { inspections: 0, readings: 0, passed: 0, sumTensile: 0, countTensile: 0, sumGpm: 0, countGpm: 0 },
-      C: { inspections: 0, readings: 0, passed: 0, sumTensile: 0, countTensile: 0, sumGpm: 0, countGpm: 0 },
-      D: { inspections: 0, readings: 0, passed: 0, sumTensile: 0, countTensile: 0, sumGpm: 0, countGpm: 0 }
+      A: { inspections: 0, readings: 0, passed: 0, sumTensile: 0, countTensile: 0, sumGpm: 0, countGpm: 0, sumAccuracy: 0, countAccuracy: 0 },
+      B: { inspections: 0, readings: 0, passed: 0, sumTensile: 0, countTensile: 0, sumGpm: 0, countGpm: 0, sumAccuracy: 0, countAccuracy: 0 },
+      C: { inspections: 0, readings: 0, passed: 0, sumTensile: 0, countTensile: 0, sumGpm: 0, countGpm: 0, sumAccuracy: 0, countAccuracy: 0 },
+      D: { inspections: 0, readings: 0, passed: 0, sumTensile: 0, countTensile: 0, sumGpm: 0, countGpm: 0, sumAccuracy: 0, countAccuracy: 0 }
     };
 
     reports.forEach(rep => {
       const mLetter = (rep.machineLetter || 'A') as 'A' | 'B' | 'C' | 'D';
       const validLetter = ['A', 'B', 'C', 'D'].includes(mLetter) ? mLetter : 'A';
+      const targets = parseTargetDims(rep.strapSize);
 
       machineStats[validLetter].inspections++;
       if (rep.status === 'PASSED') {
@@ -139,6 +187,14 @@ router.get('/analytics', async (req: Request, res: Response) => {
       rep.readings.forEach(rd => {
         totalReadingsCount++;
         machineStats[validLetter].readings++;
+
+        const acc = computeReadingAccuracyPct(rd, targets);
+        if (acc !== null) {
+          sumAccuracy += acc;
+          countAccuracy++;
+          machineStats[validLetter].sumAccuracy += acc;
+          machineStats[validLetter].countAccuracy++;
+        }
 
         if (rd.tensileStrength !== null) {
           const t = Number(rd.tensileStrength);
@@ -188,49 +244,32 @@ router.get('/analytics', async (req: Request, res: Response) => {
 
     const totalReports = reports.length;
     const passRatePct = totalReports > 0 ? Number(((passedReportsCount / totalReports) * 100).toFixed(1)) : 100;
+    const avgAccuracyPct = countAccuracy > 0 ? Number((sumAccuracy / countAccuracy).toFixed(1)) : 0;
     const avgTensileStrength = countTensile > 0 ? Number((sumTensile / countTensile).toFixed(1)) : 0;
     const avgGpm = countGpm > 0 ? Number((sumGpm / countGpm).toFixed(2)) : 0;
     const avgThicknessMm = countThickness > 0 ? Number((sumThickness / countThickness).toFixed(2)) : 0;
     const avgWidthMm = countWidth > 0 ? Number((sumWidth / countWidth).toFixed(2)) : 0;
     const avgElongationPct = countElongation > 0 ? Number((sumElongation / countElongation).toFixed(1)) : 0;
 
+    const buildMachineMetric = (mKey: 'A' | 'B' | 'C' | 'D', name: string, color: string) => {
+      const ms = machineStats[mKey];
+      return {
+        name,
+        color,
+        inspections: ms.inspections,
+        readings: ms.readings,
+        passRatePct: ms.inspections > 0 ? Number(((ms.passed / ms.inspections) * 100).toFixed(1)) : 100,
+        accuracyPct: ms.countAccuracy > 0 ? Number((ms.sumAccuracy / ms.countAccuracy).toFixed(1)) : 0,
+        avgTensile: ms.countTensile > 0 ? Number((ms.sumTensile / ms.countTensile).toFixed(1)) : 0,
+        avgGpm: ms.countGpm > 0 ? Number((ms.sumGpm / ms.countGpm).toFixed(2)) : 0
+      };
+    };
+
     const machineBreakdown = {
-      A: {
-        name: 'Machine A (EXT-01)',
-        color: '#10b981',
-        inspections: machineStats.A.inspections,
-        readings: machineStats.A.readings,
-        passRatePct: machineStats.A.inspections > 0 ? Number(((machineStats.A.passed / machineStats.A.inspections) * 100).toFixed(1)) : 100,
-        avgTensile: machineStats.A.countTensile > 0 ? Number((machineStats.A.sumTensile / machineStats.A.countTensile).toFixed(1)) : 0,
-        avgGpm: machineStats.A.countGpm > 0 ? Number((machineStats.A.sumGpm / machineStats.A.countGpm).toFixed(2)) : 0
-      },
-      B: {
-        name: 'Machine B (EXT-02)',
-        color: '#0ea5e9',
-        inspections: machineStats.B.inspections,
-        readings: machineStats.B.readings,
-        passRatePct: machineStats.B.inspections > 0 ? Number(((machineStats.B.passed / machineStats.B.inspections) * 100).toFixed(1)) : 100,
-        avgTensile: machineStats.B.countTensile > 0 ? Number((machineStats.B.sumTensile / machineStats.B.countTensile).toFixed(1)) : 0,
-        avgGpm: machineStats.B.countGpm > 0 ? Number((machineStats.B.sumGpm / machineStats.B.countGpm).toFixed(2)) : 0
-      },
-      C: {
-        name: 'Machine C (EXT-03)',
-        color: '#6366f1',
-        inspections: machineStats.C.inspections,
-        readings: machineStats.C.readings,
-        passRatePct: machineStats.C.inspections > 0 ? Number(((machineStats.C.passed / machineStats.C.inspections) * 100).toFixed(1)) : 100,
-        avgTensile: machineStats.C.countTensile > 0 ? Number((machineStats.C.sumTensile / machineStats.C.countTensile).toFixed(1)) : 0,
-        avgGpm: machineStats.C.countGpm > 0 ? Number((machineStats.C.sumGpm / machineStats.C.countGpm).toFixed(2)) : 0
-      },
-      D: {
-        name: 'Machine D (EXT-04)',
-        color: '#a855f7',
-        inspections: machineStats.D.inspections,
-        readings: machineStats.D.readings,
-        passRatePct: machineStats.D.inspections > 0 ? Number(((machineStats.D.passed / machineStats.D.inspections) * 100).toFixed(1)) : 100,
-        avgTensile: machineStats.D.countTensile > 0 ? Number((machineStats.D.sumTensile / machineStats.D.countTensile).toFixed(1)) : 0,
-        avgGpm: machineStats.D.countGpm > 0 ? Number((machineStats.D.sumGpm / machineStats.D.countGpm).toFixed(2)) : 0
-      }
+      A: buildMachineMetric('A', 'Machine A (EXT-01)', '#10b981'),
+      B: buildMachineMetric('B', 'Machine B (EXT-02)', '#0ea5e9'),
+      C: buildMachineMetric('C', 'Machine C (EXT-03)', '#6366f1'),
+      D: buildMachineMetric('D', 'Machine D (EXT-04)', '#a855f7')
     };
 
     res.json({
@@ -242,6 +281,7 @@ router.get('/analytics', async (req: Request, res: Response) => {
         totalReports,
         totalReadingsCount,
         passRatePct,
+        avgAccuracyPct,
         avgTensileStrength,
         avgGpm,
         avgThicknessMm,

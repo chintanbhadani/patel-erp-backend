@@ -188,7 +188,15 @@ router.get('/', async (req, res) => {
       where.rollGrade = String(rollGrade);
     }
     if (productionOrderNo) {
-      where.productionOrderId = { contains: String(productionOrderNo), mode: 'insensitive' };
+      const poQuery = String(productionOrderNo).trim();
+      if (poQuery.toUpperCase() === 'PLANT STOCK' || poQuery.toUpperCase() === 'UNASSIGNED') {
+        where.OR = [
+          { productionOrderId: null },
+          { productionOrderId: '' }
+        ];
+      } else {
+        where.productionOrderId = { contains: poQuery, mode: 'insensitive' };
+      }
     }
     if (date) {
       const startOfDay = new Date(String(date));
@@ -218,16 +226,93 @@ router.get('/', async (req, res) => {
     const orderDirection = String(sortOrder).toLowerCase() === 'asc' ? 'asc' : 'desc';
     const orderField = String(sortBy);
 
+    const buildSummary = async () => {
+      const [overallAgg, giveawayAgg, savedAgg, gradeAgg] = await Promise.all([
+        prisma.weighmentLedgerEntry.aggregate({
+          where,
+          _sum: { billedWeightKg: true, actualNetWeightKg: true, giveawayWeightKg: true },
+          _count: true
+        }),
+        prisma.weighmentLedgerEntry.aggregate({
+          where: { AND: [where, { giveawayWeightKg: { gt: 0 } }] },
+          _sum: { giveawayWeightKg: true },
+          _count: true
+        }),
+        prisma.weighmentLedgerEntry.aggregate({
+          where: { AND: [where, { giveawayWeightKg: { lt: 0 } }] },
+          _sum: { giveawayWeightKg: true },
+          _count: true
+        }),
+        prisma.weighmentLedgerEntry.groupBy({
+          by: ['rollGrade'],
+          where,
+          _sum: { billedWeightKg: true, actualNetWeightKg: true },
+          _count: true
+        })
+      ]);
+
+      const totalBilledKg = Number((overallAgg._sum.billedWeightKg || 0).toFixed(2));
+      const totalActualNetKg = Number((overallAgg._sum.actualNetWeightKg || 0).toFixed(2));
+      const totalGiveawayKg = Number((giveawayAgg._sum.giveawayWeightKg || 0).toFixed(2));
+      const totalSavedKg = Number(Math.abs(savedAgg._sum.giveawayWeightKg || 0).toFixed(2));
+      const netVarianceKg = Number((totalActualNetKg - totalBilledKg).toFixed(2));
+
+      let gradeAKg = 0, gradeACount = 0, gradeBKg = 0, gradeBCount = 0, gradeCKg = 0, gradeCCount = 0;
+      for (const g of gradeAgg) {
+        const normalizedGrade = String(g.rollGrade || '').toUpperCase().replace(/[^A-Z]/g, '');
+        if (normalizedGrade === 'GRADEA' || normalizedGrade === 'A') {
+          gradeAKg += Number(g._sum.billedWeightKg || 0);
+          gradeACount += g._count;
+        } else if (normalizedGrade === 'GRADEB' || normalizedGrade === 'B') {
+          gradeBKg += Number(g._sum.billedWeightKg || 0);
+          gradeBCount += g._count;
+        } else if (normalizedGrade === 'GRADEC' || normalizedGrade === 'C') {
+          gradeCKg += Number(g._sum.actualNetWeightKg || 0);
+          gradeCCount += g._count;
+        }
+      }
+      gradeAKg = Number(gradeAKg.toFixed(2));
+      gradeBKg = Number(gradeBKg.toFixed(2));
+      gradeCKg = Number(gradeCKg.toFixed(2));
+
+      const totalRolls = overallAgg._count;
+      const giveawayRollCount = giveawayAgg._count;
+      const savedRollCount = savedAgg._count;
+      const exactRollCount = Math.max(0, totalRolls - giveawayRollCount - savedRollCount);
+
+      return {
+        totalRolls,
+        totalBilledKg,
+        totalActualNetKg,
+        totalGiveawayKg,
+        giveawayRollCount,
+        totalSavedKg,
+        savedRollCount,
+        exactRollCount,
+        netVarianceKg,
+        gradeAKg,
+        gradeACount,
+        gradeBKg,
+        gradeBCount,
+        gradeCKg,
+        gradeCCount
+      };
+    };
+
     // If 'all=true' is explicitly requested (e.g. for full Excel / CSV export)
     if (all === 'true') {
-      const entries = await prisma.weighmentLedgerEntry.findMany({
-        where,
-        orderBy: { [orderField]: orderDirection }
-      });
+      const [entries, summary] = await Promise.all([
+        prisma.weighmentLedgerEntry.findMany({
+          where,
+          orderBy: { [orderField]: orderDirection }
+        }),
+        buildSummary()
+      ]);
       return res.json({
         success: true,
         data: entries,
-        total: entries.length
+        total: entries.length,
+        summary
       });
     }
 
@@ -235,19 +320,21 @@ router.get('/', async (req, res) => {
     const limitNum = Math.max(1, Math.min(500, parseInt(String(limit), 10) || 20));
     const skip = (pageNum - 1) * limitNum;
 
-    const [total, entries] = await Promise.all([
+    const [total, entries, summary] = await Promise.all([
       prisma.weighmentLedgerEntry.count({ where }),
       prisma.weighmentLedgerEntry.findMany({
         where,
         skip,
         take: limitNum,
         orderBy: { [orderField]: orderDirection }
-      })
+      }),
+      buildSummary()
     ]);
 
     res.json({
       success: true,
       data: entries,
+      summary,
       pagination: {
         total,
         page: pageNum,
@@ -257,6 +344,122 @@ router.get('/', async (req, res) => {
     });
   } catch (error: any) {
     console.error('Error fetching weighment ledger entries:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// GET /api/weighment-ledger/order-summary - Per-Production Order Giveaway & Saved breakdown
+router.get('/order-summary', async (_req, res) => {
+  try {
+    const [rows, orders] = await Promise.all([
+      prisma.$queryRaw<Array<{
+        orderKey: string;
+        totalRolls: number;
+        totalBilledKg: number;
+        totalActualNetKg: number;
+        totalGiveawayKg: number;
+        giveawayRollCount: number;
+        totalSavedKg: number;
+        savedRollCount: number;
+        exactRollCount: number;
+        netVarianceKg: number;
+        lastWeighedAt: Date;
+      }>>`
+        SELECT
+          COALESCE(NULLIF(TRIM("productionOrderId"), ''), 'Plant Stock') AS "orderKey",
+          COUNT(*)::int AS "totalRolls",
+          ROUND(COALESCE(SUM("billedWeightKg"), 0)::numeric, 2)::float8 AS "totalBilledKg",
+          ROUND(COALESCE(SUM("actualNetWeightKg"), 0)::numeric, 2)::float8 AS "totalActualNetKg",
+          ROUND(COALESCE(SUM(CASE WHEN COALESCE("giveawayWeightKg", "actualNetWeightKg" - "billedWeightKg") > 0.0001 THEN COALESCE("giveawayWeightKg", "actualNetWeightKg" - "billedWeightKg") ELSE 0 END), 0)::numeric, 2)::float8 AS "totalGiveawayKg",
+          COUNT(*) FILTER (WHERE COALESCE("giveawayWeightKg", "actualNetWeightKg" - "billedWeightKg") > 0.0001)::int AS "giveawayRollCount",
+          ROUND(COALESCE(SUM(CASE WHEN COALESCE("giveawayWeightKg", "actualNetWeightKg" - "billedWeightKg") < -0.0001 THEN ABS(COALESCE("giveawayWeightKg", "actualNetWeightKg" - "billedWeightKg")) ELSE 0 END), 0)::numeric, 2)::float8 AS "totalSavedKg",
+          COUNT(*) FILTER (WHERE COALESCE("giveawayWeightKg", "actualNetWeightKg" - "billedWeightKg") < -0.0001)::int AS "savedRollCount",
+          COUNT(*) FILTER (WHERE ABS(COALESCE("giveawayWeightKg", "actualNetWeightKg" - "billedWeightKg")) <= 0.0001)::int AS "exactRollCount",
+          ROUND(COALESCE(SUM("actualNetWeightKg" - "billedWeightKg"), 0)::numeric, 2)::float8 AS "netVarianceKg",
+          MAX("createdAt") AS "lastWeighedAt"
+        FROM "WeighmentLedgerEntry"
+        GROUP BY 1
+        ORDER BY
+          CASE WHEN COALESCE(NULLIF(TRIM("productionOrderId"), ''), 'Plant Stock') = 'Plant Stock' THEN 1 ELSE 0 END ASC,
+          MAX("createdAt") DESC
+      `,
+      prisma.productionOrder.findMany({
+        select: {
+          id: true,
+          orderNumber: true,
+          customerName: true,
+          client: { select: { companyName: true } }
+        }
+      })
+    ]);
+
+    const orderMetaMap = new Map<string, { orderNumber: string; customerName: string }>();
+    for (const o of orders) {
+      const customerName = o.customerName || o.client?.companyName || '';
+      if (o.orderNumber) {
+        orderMetaMap.set(o.orderNumber.toUpperCase(), { orderNumber: o.orderNumber, customerName });
+      }
+      orderMetaMap.set(o.id.toUpperCase(), { orderNumber: o.orderNumber || o.id, customerName });
+    }
+
+    const data = rows.map(r => {
+      const meta = orderMetaMap.get(r.orderKey.toUpperCase());
+      return {
+        productionOrderId: r.orderKey,
+        orderNumber: r.orderKey === 'Plant Stock' ? 'Plant Stock' : (meta?.orderNumber || r.orderKey),
+        customerName: r.orderKey === 'Plant Stock' ? 'Unassigned Plant Stock' : (meta?.customerName || ''),
+        totalRolls: Number(r.totalRolls) || 0,
+        totalBilledKg: Number(r.totalBilledKg) || 0,
+        totalActualNetKg: Number(r.totalActualNetKg) || 0,
+        totalGiveawayKg: Number(r.totalGiveawayKg) || 0,
+        giveawayRollCount: Number(r.giveawayRollCount) || 0,
+        totalSavedKg: Number(r.totalSavedKg) || 0,
+        savedRollCount: Number(r.savedRollCount) || 0,
+        exactRollCount: Number(r.exactRollCount) || 0,
+        netVarianceKg: Number(r.netVarianceKg) || 0,
+        lastWeighedAt: r.lastWeighedAt
+      };
+    });
+
+    res.json({ success: true, data });
+  } catch (error: any) {
+    console.error('Error building order-wise weighment summary:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// PATCH /api/weighment-ledger/assign-order - Assign or clear Production Order ID on one or many rolls
+router.patch('/assign-order', async (req, res) => {
+  try {
+    const { ids, id, productionOrderId } = req.body;
+    const targetIds: string[] = Array.isArray(ids)
+      ? ids.map((v: any) => String(v)).filter(Boolean)
+      : id
+      ? [String(id)]
+      : [];
+
+    if (targetIds.length === 0) {
+      return res.status(400).json({ success: false, message: 'Please select at least one roll record.' });
+    }
+
+    const rawOrder = productionOrderId ? String(productionOrderId).trim() : '';
+    const cleanOrderId = !rawOrder || rawOrder.toUpperCase() === 'PLANT STOCK' ? null : rawOrder;
+
+    const result = await prisma.weighmentLedgerEntry.updateMany({
+      where: { id: { in: targetIds } },
+      data: { productionOrderId: cleanOrderId }
+    });
+
+    res.json({
+      success: true,
+      count: result.count,
+      productionOrderId: cleanOrderId,
+      message: cleanOrderId
+        ? `Linked ${result.count} roll(s) to ${cleanOrderId}.`
+        : `Cleared Production Order link on ${result.count} roll(s).`
+    });
+  } catch (error: any) {
+    console.error('Error assigning Production Order to weighments:', error);
     res.status(500).json({ success: false, message: error.message });
   }
 });
