@@ -24,6 +24,12 @@ function getMachineInfo(machineNo?: string | null, rollCode?: string | null): { 
   return { code: 'EXT-01', letter: 'A', name: 'Machine 1 (Line A)' };
 }
 
+// Helper to format a Date as UTC YYYY-MM-DD
+function toUtcDateStr(dateInput: Date | string): string {
+  const d = new Date(dateInput);
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
+}
+
 // Helper to get date boundaries covering the full 24-hour day in both UTC and local time
 function getDayDateRange(dateStr: string): { start: Date; end: Date } {
   const [y, m, d] = dateStr.split('-').map(Number);
@@ -32,9 +38,94 @@ function getDayDateRange(dateStr: string): { start: Date; end: Date } {
   return { start, end };
 }
 
+// Fetch completed/stock-posted ProductionOrderItems whose completion date falls in [rangeStart, rangeEnd]
+async function fetchCompletedOrderItemsInRange(rangeStart: Date, rangeEnd: Date) {
+  const items = await prisma.productionOrderItem.findMany({
+    where: {
+      OR: [
+        { status: 'Completed' },
+        { isStockPosted: true },
+        { completionPercentage: { gte: 100 } }
+      ]
+    },
+    select: {
+      assignedMachine: true,
+      quantity: true,
+      netWtArticles: true,
+      totalWt: true,
+      actualProducedQty: true,
+      unit: true,
+      sizeLength: true,
+      stockPostedAt: true,
+      updatedAt: true,
+      productionOrder: {
+        select: {
+          id: true,
+          orderNumber: true
+        }
+      }
+    }
+  });
+
+  return items.filter(item => {
+    const rawDate = item.stockPostedAt || item.updatedAt;
+    if (!rawDate) return false;
+    const d = new Date(rawDate);
+    return d >= rangeStart && d <= rangeEnd;
+  });
+}
+
+function getCompletedItemWeightKg(item: any): number {
+  return (
+    Number(item.totalWt) ||
+    (Number(item.netWtArticles) > 0 && Number(item.quantity) > 0
+      ? Number(item.netWtArticles) * Number(item.quantity)
+      : Number(item.actualProducedQty) || Number(item.quantity) || 0)
+  );
+}
+
+// Compute total daily finished output KG & roll count (WeighmentLedgerEntry + unweighed completed ProductionOrderItems)
+async function computeDayOutput(start: Date, end: Date): Promise<{ totalOutputKg: number; totalRolls: number }> {
+  const [weighments, completedItems] = await Promise.all([
+    prisma.weighmentLedgerEntry.findMany({
+      where: { createdAt: { gte: start, lte: end } },
+      select: { machineNo: true, rollStickerCode: true, productionOrderId: true, actualNetWeightKg: true }
+    }),
+    fetchCompletedOrderItemsInRange(start, end)
+  ]);
+
+  let totalKg = 0;
+  let totalRolls = weighments.length;
+  const weighedPoKeys = new Set<string>();
+  weighments.forEach(w => {
+    totalKg += Number(w.actualNetWeightKg) || 0;
+    if (w.productionOrderId && String(w.productionOrderId).trim()) {
+      const info = getMachineInfo(w.machineNo, w.rollStickerCode);
+      weighedPoKeys.add(`${String(w.productionOrderId).trim().toUpperCase()}__${info.letter}`);
+    }
+  });
+
+  completedItems.forEach(item => {
+    const info = getMachineInfo(item.assignedMachine, null);
+    const orderNoKey = item.productionOrder?.orderNumber ? `${item.productionOrder.orderNumber.toUpperCase()}__${info.letter}` : '';
+    const orderIdKey = item.productionOrder?.id ? `${item.productionOrder.id.toUpperCase()}__${info.letter}` : '';
+    if ((orderNoKey && weighedPoKeys.has(orderNoKey)) || (orderIdKey && weighedPoKeys.has(orderIdKey))) {
+      return;
+    }
+    const wt = getCompletedItemWeightKg(item);
+    if (wt > 0) {
+      totalKg += wt;
+      totalRolls += Math.max(1, Math.round(Number(item.quantity) || 1));
+    }
+  });
+
+  return { totalOutputKg: Number(totalKg.toFixed(2)), totalRolls };
+}
+
 /**
  * GET /api/daily-plant-log/production-summary?date=YYYY-MM-DD
- * Auto-aggregates finished goods production directly from WeighmentLedgerEntry for a given date
+ * Auto-aggregates finished goods production directly from WeighmentLedgerEntry + completed ProductionOrderItems
+ * and also falls back to RawMaterialFeedingLog + GrinderLogEntry if DailyPlantLog isn't logged yet.
  */
 router.get('/production-summary', async (req: Request, res: Response) => {
   try {
@@ -45,15 +136,35 @@ router.get('/production-summary', async (req: Request, res: Response) => {
 
     const { start, end } = getDayDateRange(date);
 
-    // 1. Fetch all weighment records for this date
-    const weighments = await prisma.weighmentLedgerEntry.findMany({
-      where: {
-        createdAt: {
-          gte: start,
-          lte: end
+    // 1. Fetch weighment records, completed order items, feeding logs, and grinder logs for this date
+    const [weighments, completedItems, feedingLogs, grinderLogs] = await Promise.all([
+      prisma.weighmentLedgerEntry.findMany({
+        where: {
+          createdAt: {
+            gte: start,
+            lte: end
+          }
         }
-      }
-    });
+      }),
+      fetchCompletedOrderItemsInRange(start, end),
+      prisma.rawMaterialFeedingLog.findMany({
+        where: {
+          date: {
+            gte: start,
+            lte: end
+          }
+        },
+        include: { items: true }
+      }),
+      prisma.grinderLogEntry.findMany({
+        where: {
+          date: {
+            gte: start,
+            lte: end
+          }
+        }
+      })
+    ]);
 
     // 2. Initialize Machine breakdown structure
     const machines: Record<'A' | 'B' | 'C' | 'D', {
@@ -76,11 +187,16 @@ router.get('/production-summary', async (req: Request, res: Response) => {
     let totalRollKg = 0;
     let totalBags = 0;
     let totalBagKg = 0;
+    const weighedPoKeys = new Set<string>();
 
     weighments.forEach(item => {
       const info = getMachineInfo(item.machineNo, item.rollStickerCode);
       const wt = Number(item.actualNetWeightKg) || 0;
       const isBag = String(item.productName || '').toLowerCase().includes('bag') || String(item.rollGrade || '').toLowerCase().includes('bag');
+
+      if (item.productionOrderId && String(item.productionOrderId).trim()) {
+        weighedPoKeys.add(`${String(item.productionOrderId).trim().toUpperCase()}__${info.letter}`);
+      }
 
       if (isBag) {
         machines[info.letter].bagCount += 1;
@@ -91,6 +207,34 @@ router.get('/production-summary', async (req: Request, res: Response) => {
         machines[info.letter].rollCount += 1;
         machines[info.letter].rollKg += wt;
         totalRolls += 1;
+        totalRollKg += wt;
+      }
+      machines[info.letter].totalKg += wt;
+    });
+
+    // Add completed ProductionOrderItems that don't have weighment rows yet
+    completedItems.forEach(item => {
+      const info = getMachineInfo(item.assignedMachine, null);
+      const orderNoKey = item.productionOrder?.orderNumber ? `${item.productionOrder.orderNumber.toUpperCase()}__${info.letter}` : '';
+      const orderIdKey = item.productionOrder?.id ? `${item.productionOrder.id.toUpperCase()}__${info.letter}` : '';
+      if ((orderNoKey && weighedPoKeys.has(orderNoKey)) || (orderIdKey && weighedPoKeys.has(orderIdKey))) {
+        return;
+      }
+
+      const wt = getCompletedItemWeightKg(item);
+      if (wt <= 0) return;
+      const count = Math.max(1, Math.round(Number(item.quantity) || 1));
+      const isBag = String(item.unit || '').toLowerCase().includes('bag') || String(item.sizeLength || '').toLowerCase().includes('bag');
+
+      if (isBag) {
+        machines[info.letter].bagCount += count;
+        machines[info.letter].bagKg += wt;
+        totalBags += count;
+        totalBagKg += wt;
+      } else {
+        machines[info.letter].rollCount += count;
+        machines[info.letter].rollKg += wt;
+        totalRolls += count;
         totalRollKg += wt;
       }
       machines[info.letter].totalKg += wt;
@@ -116,6 +260,21 @@ router.get('/production-summary', async (req: Request, res: Response) => {
       }
     });
 
+    // Aggregate feeding & grinder defaults so DailyPlantLogFormPage shows pre-filled feeding/wastage even before manual entry
+    const feedingByGrade: Record<string, number> = { F: 0, G: 0, M: 0, E: 0, V: 0 };
+    feedingLogs.forEach(log => {
+      (log.items || []).forEach(it => {
+        const g = (it.gradeCode || '').toUpperCase();
+        if (feedingByGrade[g] !== undefined) {
+          feedingByGrade[g] += Number(it.totalWeightKg) || 0;
+        }
+      });
+    });
+    const grinderWasteKg = grinderLogs.reduce(
+      (sum, g) => sum + (Number(g.bhukiKg) || 0) + (Number(g.rooKg) || 0) + (Number(g.pavdarKg) || 0),
+      0
+    );
+
     res.json({
       date,
       machineOutputs: machines,
@@ -125,8 +284,10 @@ router.get('/production-summary', async (req: Request, res: Response) => {
         totalBags,
         totalBagKg: Number(totalBagKg.toFixed(2)),
         totalOutputKg,
-        weighmentEntriesCount: weighments.length
+        weighmentEntriesCount: weighments.length + completedItems.length
       },
+      feedingByGrade,
+      grinderWasteKg: Number(grinderWasteKg.toFixed(2)),
       existingLog
     });
   } catch (error: any) {
@@ -157,14 +318,8 @@ router.post('/', async (req: Request, res: Response) => {
 
     const { start, end } = getDayDateRange(date);
 
-    // Calculate total weighed output for this date to determine power cost per kg
-    const weighments = await prisma.weighmentLedgerEntry.findMany({
-      where: {
-        createdAt: { gte: start, lte: end }
-      },
-      select: { actualNetWeightKg: true }
-    });
-    const totalOutputKg = weighments.reduce((sum, w) => sum + (Number(w.actualNetWeightKg) || 0), 0);
+    // Calculate total output KG (weighments + completed orders) for power cost per kg
+    const { totalOutputKg, totalRolls } = await computeDayOutput(start, end);
     const billNum = Number(pgvclBillAmount) || 0;
     const powerCostPerKg = totalOutputKg > 0 ? Number((billNum / totalOutputKg).toFixed(2)) : 0;
 
@@ -247,7 +402,7 @@ router.post('/', async (req: Request, res: Response) => {
           bagPurNos: Number(ancillaries.bagPurNos) || 0,
           bagStockNos: Number(ancillaries.bagStockNos) || 0,
           paperCorePurNos: Number(ancillaries.paperCorePurNos) || 0,
-          paperCoreUsedNos: Number(ancillaries.paperCoreUsedNos) || weighments.length,
+          paperCoreUsedNos: Number(ancillaries.paperCoreUsedNos) || totalRolls,
           paperCoreStockNos: Number(ancillaries.paperCoreStockNos) || 0,
           lumpsGenKg: Number(ancillaries.lumpsGenKg) || 0,
           lumpsSalesKg: Number(ancillaries.lumpsSalesKg) || 0,
@@ -311,12 +466,8 @@ router.post('/bulk-upload', async (req: Request, res: Response) => {
         if (!date) continue;
         const { start, end } = getDayDateRange(date);
 
-        // Calculate power cost per kg from weighments
-        const weighments = await tx.weighmentLedgerEntry.findMany({
-          where: { createdAt: { gte: start, lte: end } },
-          select: { actualNetWeightKg: true }
-        });
-        const totalOutputKg = weighments.reduce((sum, w) => sum + (Number(w.actualNetWeightKg) || 0), 0);
+        // Calculate power cost per kg from weighments + completed orders
+        const { totalOutputKg } = await computeDayOutput(start, end);
         const billNum = Number(pgvclBillAmount) || 0;
         const powerCostPerKg = totalOutputKg > 0 ? Number((billNum / totalOutputKg).toFixed(2)) : 0;
 
@@ -505,56 +656,121 @@ router.get('/master-sheet', async (req: Request, res: Response) => {
       periodLabel = monthStr;
     }
 
-    // 1. Fetch all weighments for the range in one single query
-    const allWeighments = await prisma.weighmentLedgerEntry.findMany({
-      where: {
-        createdAt: {
-          gte: rangeStart,
-          lte: rangeEnd
+    // 1. Fetch weighments, completed ProductionOrderItems, feeding logs, grinder logs, and daily plant logs in parallel
+    const [allWeighments, completedItems, allPlantLogs, allFeedingLogs, allGrinderLogs] = await Promise.all([
+      prisma.weighmentLedgerEntry.findMany({
+        where: {
+          createdAt: {
+            gte: rangeStart,
+            lte: rangeEnd
+          }
+        },
+        select: {
+          id: true,
+          machineNo: true,
+          rollStickerCode: true,
+          productionOrderId: true,
+          actualNetWeightKg: true,
+          productName: true,
+          rollGrade: true,
+          createdAt: true
         }
-      },
-      select: {
-        id: true,
-        machineNo: true,
-        rollStickerCode: true,
-        actualNetWeightKg: true,
-        productName: true,
-        rollGrade: true,
-        createdAt: true
-      }
-    });
-
-    // 2. Fetch all daily plant logs for the range
-    const allPlantLogs = await prisma.dailyPlantLog.findMany({
-      where: {
-        date: {
-          gte: rangeStart,
-          lte: rangeEnd
+      }),
+      fetchCompletedOrderItemsInRange(rangeStart, rangeEnd),
+      prisma.dailyPlantLog.findMany({
+        where: {
+          date: {
+            gte: rangeStart,
+            lte: rangeEnd
+          }
+        },
+        include: {
+          materialConsumptions: true,
+          wastage: true,
+          ancillaries: true
         }
-      },
-      include: {
-        materialConsumptions: true,
-        wastage: true,
-        ancillaries: true
-      }
-    });
+      }),
+      prisma.rawMaterialFeedingLog.findMany({
+        where: {
+          date: {
+            gte: rangeStart,
+            lte: rangeEnd
+          }
+        },
+        include: {
+          items: true
+        }
+      }),
+      prisma.grinderLogEntry.findMany({
+        where: {
+          date: {
+            gte: rangeStart,
+            lte: rangeEnd
+          }
+        }
+      })
+    ]);
 
     // Index plant logs by date string "YYYY-MM-DD"
     const logByDateMap = new Map<string, any>();
     allPlantLogs.forEach(log => {
-      const d = new Date(log.date);
-      const dateStr = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
-      logByDateMap.set(dateStr, log);
+      logByDateMap.set(toUtcDateStr(log.date), log);
     });
 
-    // Index weighments by date string "YYYY-MM-DD"
+    // Index weighments by date string "YYYY-MM-DD" and track weighed (PO, machineLetter) to avoid double counting
     const weighmentsByDateMap = new Map<string, any[]>();
+    const weighedPoKeys = new Set<string>();
     allWeighments.forEach(w => {
-      const d = new Date(w.createdAt);
-      const dateStr = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
+      const dateStr = toUtcDateStr(w.createdAt);
       const list = weighmentsByDateMap.get(dateStr) || [];
       list.push(w);
       weighmentsByDateMap.set(dateStr, list);
+
+      if (w.productionOrderId && String(w.productionOrderId).trim()) {
+        const info = getMachineInfo(w.machineNo, w.rollStickerCode);
+        weighedPoKeys.add(`${String(w.productionOrderId).trim().toUpperCase()}__${info.letter}`);
+      }
+    });
+
+    // Index completed ProductionOrderItems by date string "YYYY-MM-DD"
+    const completedItemsByDateMap = new Map<string, any[]>();
+    completedItems.forEach(item => {
+      const info = getMachineInfo(item.assignedMachine, null);
+      const orderNoKey = item.productionOrder?.orderNumber ? `${item.productionOrder.orderNumber.toUpperCase()}__${info.letter}` : '';
+      const orderIdKey = item.productionOrder?.id ? `${item.productionOrder.id.toUpperCase()}__${info.letter}` : '';
+      if ((orderNoKey && weighedPoKeys.has(orderNoKey)) || (orderIdKey && weighedPoKeys.has(orderIdKey))) {
+        return;
+      }
+      const rawDate = item.stockPostedAt || item.updatedAt;
+      if (!rawDate) return;
+      const dateStr = toUtcDateStr(rawDate);
+      const list = completedItemsByDateMap.get(dateStr) || [];
+      list.push(item);
+      completedItemsByDateMap.set(dateStr, list);
+    });
+
+    // Index RawMaterialFeedingLog consumption by date string "YYYY-MM-DD" and gradeCode
+    const feedingByDateMap = new Map<string, Record<string, number>>();
+    allFeedingLogs.forEach(log => {
+      const dateStr = toUtcDateStr(log.date);
+      const rec = feedingByDateMap.get(dateStr) || { F: 0, G: 0, M: 0, E: 0, V: 0 };
+      (log.items || []).forEach(it => {
+        const code = (it.gradeCode || '').toUpperCase();
+        if (rec[code] !== undefined) {
+          rec[code] += Number(it.totalWeightKg) || 0;
+        }
+      });
+      feedingByDateMap.set(dateStr, rec);
+    });
+
+    // Index GrinderLogEntry waste & flakes output by date string "YYYY-MM-DD"
+    const grinderByDateMap = new Map<string, { flakesKg: number; wasteKg: number }>();
+    allGrinderLogs.forEach(g => {
+      const dateStr = toUtcDateStr(g.date);
+      const currG = grinderByDateMap.get(dateStr) || { flakesKg: 0, wasteKg: 0 };
+      currG.flakesKg += Number(g.totalKg) || 0;
+      currG.wasteKg += (Number(g.bhukiKg) || 0) + (Number(g.rooKg) || 0) + (Number(g.pavdarKg) || 0);
+      grinderByDateMap.set(dateStr, currG);
     });
 
     // 3. Build day-by-day rows
@@ -587,9 +803,12 @@ router.get('/master-sheet', async (req: Request, res: Response) => {
       const d = String(curr.getUTCDate()).padStart(2, '0');
       const dateStr = `${y}-${m}-${d}`;
       const dayWeighments = weighmentsByDateMap.get(dateStr) || [];
+      const dayCompletedItems = completedItemsByDateMap.get(dateStr) || [];
       const plantLog = logByDateMap.get(dateStr);
+      const dayFeeding = feedingByDateMap.get(dateStr);
+      const dayGrinder = grinderByDateMap.get(dateStr);
 
-      // Aggregate machine production from weighing
+      // Aggregate machine production from weighing + completed production orders
       const machines = {
         A: { rollCount: 0, rollKg: 0, bagCount: 0, bagKg: 0, totalKg: 0 },
         B: { rollCount: 0, rollKg: 0, bagCount: 0, bagKg: 0, totalKg: 0 },
@@ -628,10 +847,38 @@ router.get('/master-sheet', async (req: Request, res: Response) => {
         machineTotals[info.letter].totalKg += wt;
       });
 
+      dayCompletedItems.forEach(item => {
+        const info = getMachineInfo(item.assignedMachine, null);
+        const wt = getCompletedItemWeightKg(item);
+        if (wt <= 0) return;
+        const count = Math.max(1, Math.round(Number(item.quantity) || 1));
+        const isBag = String(item.unit || '').toLowerCase().includes('bag') || String(item.sizeLength || '').toLowerCase().includes('bag');
+
+        if (isBag && (info.letter === 'A' || info.letter === 'B')) {
+          machines[info.letter].bagCount += count;
+          machines[info.letter].bagKg += wt;
+          dayTotalBag += count;
+          dayTotalBagKg += wt;
+
+          machineTotals[info.letter].bagCount += count;
+          machineTotals[info.letter].bagKg += wt;
+        } else {
+          machines[info.letter].rollCount += count;
+          machines[info.letter].rollKg += wt;
+          dayTotalRoll += count;
+          dayTotalRollKg += wt;
+
+          machineTotals[info.letter].rollCount += count;
+          machineTotals[info.letter].rollKg += wt;
+        }
+        machines[info.letter].totalKg += wt;
+        machineTotals[info.letter].totalKg += wt;
+      });
+
       const dayOutputKg = Number((dayTotalRollKg + dayTotalBagKg).toFixed(2));
       if (dayOutputKg > 0) activeDaysCount++;
 
-      // Material consumption mapping
+      // Material consumption mapping: start with DailyPlantLog and fill missing grades from RawMaterialFeedingLog
       const consumptionsMap: Record<string, { consumedKg: number; purchasedKg: number; closingStockKg: number }> = {
         F: { consumedKg: 0, purchasedKg: 0, closingStockKg: 0 },
         G: { consumedKg: 0, purchasedKg: 0, closingStockKg: 0 },
@@ -640,7 +887,6 @@ router.get('/master-sheet', async (req: Request, res: Response) => {
         V: { consumedKg: 0, purchasedKg: 0, closingStockKg: 0 }
       };
 
-      let dayConsKg = 0;
       if (plantLog && plantLog.materialConsumptions) {
         plantLog.materialConsumptions.forEach((mc: any) => {
           const code = (mc.gradeCode || '').toUpperCase();
@@ -648,16 +894,39 @@ router.get('/master-sheet', async (req: Request, res: Response) => {
             consumptionsMap[code].consumedKg = Number(mc.consumedKg) || 0;
             consumptionsMap[code].purchasedKg = Number(mc.purchasedKg) || 0;
             consumptionsMap[code].closingStockKg = Number(mc.closingStockKg) || 0;
-            dayConsKg += Number(mc.consumedKg) || 0;
           }
         });
       }
 
-      // Wastage
+      if (dayFeeding) {
+        (['F', 'G', 'M', 'E', 'V'] as const).forEach(code => {
+          if (consumptionsMap[code].consumedKg <= 0 && (dayFeeding[code] || 0) > 0) {
+            consumptionsMap[code].consumedKg = Number(dayFeeding[code].toFixed(2));
+          }
+        });
+      }
+
+      if (dayGrinder && dayGrinder.flakesKg > 0 && consumptionsMap.G.purchasedKg <= 0) {
+        consumptionsMap.G.purchasedKg = Number(dayGrinder.flakesKg.toFixed(2));
+      }
+
+      const dayConsKg = Number(
+        (['F', 'G', 'M', 'E', 'V'] as const)
+          .reduce((sum, code) => sum + consumptionsMap[code].consumedKg, 0)
+          .toFixed(2)
+      );
+
+      // Wastage: DailyPlantLog wastage, or fallback to GrinderLogEntry wastage
       const burntWaste = plantLog?.wastage ? Number(plantLog.wastage.burntWasteKg) || 0 : 0;
       const stockWaste = plantLog?.wastage ? Number(plantLog.wastage.stockWasteKg) || 0 : 0;
-      const plantWaste = plantLog?.wastage ? Number(plantLog.wastage.plantWasteKg) || 0 : 0;
-      const dayTotalWaste = burntWaste + stockWaste + plantWaste;
+      const manualPlantWaste = plantLog?.wastage ? Number(plantLog.wastage.plantWasteKg) || 0 : 0;
+      const plantWaste =
+        manualPlantWaste > 0
+          ? manualPlantWaste
+          : dayGrinder && dayGrinder.wasteKg > 0
+            ? Number(dayGrinder.wasteKg.toFixed(2))
+            : 0;
+      const dayTotalWaste = Number((burntWaste + stockWaste + plantWaste).toFixed(2));
 
       // Ancillaries
       const anc = plantLog?.ancillaries || {};
@@ -768,7 +1037,7 @@ router.get('/master-sheet', async (req: Request, res: Response) => {
     const powerCostPerDay = totalPgvclBill > 0 ? Math.round(totalPgvclBill / effectiveDays) : 0;
     const powerCostPerKg = totalOutputKg > 0 ? Number((totalPgvclBill / totalOutputKg).toFixed(2)) : 0;
     const totalWasteKg = totalBurntWasteKg + totalStockWasteKg + totalPlantWasteKg;
-    const totalDifferenceKg = Number((totalConsKg - (totalOutputKg + totalWasteKg)).toFixed(2));
+    const totalDifferenceKg = totalConsKg > 0 ? Number((totalConsKg - (totalOutputKg + totalWasteKg)).toFixed(2)) : 0;
 
     res.json({
       month: monthStr,
