@@ -428,11 +428,91 @@ router.get('/order-summary', async (_req, res) => {
   }
 });
 
+/**
+ * Resolves existing roll counts & highest suffix per Production Order (matching orderNumber or id).
+ */
+async function resolveOrderRollStats(rawOrderIds: string[]) {
+  const cleaned = Array.from(new Set(rawOrderIds.map((v) => String(v || '').trim()).filter(Boolean)));
+  const stats = new Map<string, { canonicalOrderNo: string; existingCount: number; maxSuffix: number }>();
+  const inputToCanonical = new Map<string, string>();
+  if (cleaned.length === 0) return { stats, inputToCanonical };
+
+  const orders = await prisma.productionOrder.findMany({
+    where: {
+      OR: [
+        { orderNumber: { in: cleaned, mode: 'insensitive' } },
+        { id: { in: cleaned } }
+      ]
+    },
+    select: { id: true, orderNumber: true }
+  });
+
+  const inputToCanonical = new Map<string, string>();
+  const allCandidateKeys = new Set<string>();
+
+  for (const input of cleaned) {
+    const matched = orders.find(
+      (o) =>
+        (o.orderNumber && o.orderNumber.toUpperCase() === input.toUpperCase()) ||
+        o.id === input
+    );
+    const canonical = matched?.orderNumber || input;
+    inputToCanonical.set(input.toUpperCase(), canonical);
+    allCandidateKeys.add(input);
+    if (matched?.id) {
+      allCandidateKeys.add(matched.id);
+      inputToCanonical.set(matched.id.toUpperCase(), canonical);
+    }
+    if (matched?.orderNumber) {
+      allCandidateKeys.add(matched.orderNumber);
+      inputToCanonical.set(matched.orderNumber.toUpperCase(), canonical);
+    }
+    stats.set(canonical.toUpperCase(), {
+      canonicalOrderNo: canonical,
+      existingCount: 0,
+      maxSuffix: 0
+    });
+  }
+
+  const existingRows = await prisma.weighmentLedgerEntry.findMany({
+    where: {
+      OR: Array.from(allCandidateKeys).map((key) => ({
+        productionOrderId: { equals: key, mode: 'insensitive' }
+      }))
+    },
+    select: {
+      productionOrderId: true,
+      manualSuffix: true,
+      rollStickerCode: true
+    }
+  });
+
+  for (const row of existingRows) {
+    const rawKey = String(row.productionOrderId || '').trim().toUpperCase();
+    const canonical = inputToCanonical.get(rawKey) || String(row.productionOrderId || '').trim();
+    const bucket = stats.get(canonical.toUpperCase());
+    if (!bucket) continue;
+
+    bucket.existingCount += 1;
+    const parsedManual = row.manualSuffix ? parseInt(String(row.manualSuffix).replace(/\D+/g, ''), 10) : NaN;
+    if (!Number.isNaN(parsedManual) && parsedManual > bucket.maxSuffix) {
+      bucket.maxSuffix = parsedManual;
+    } else if (row.rollStickerCode && row.rollStickerCode.length > 6) {
+      const trailing = parseInt(row.rollStickerCode.slice(6).replace(/\D+/g, ''), 10);
+      if (!Number.isNaN(trailing) && trailing > bucket.maxSuffix) {
+        bucket.maxSuffix = trailing;
+      }
+    }
+  }
+
+  return { stats, inputToCanonical };
+}
+
 // GET /api/weighment-ledger/next-roll-number - Auto-increment roll suffix per Production Order
 router.get('/next-roll-number', async (req, res) => {
   try {
     const rawOrderId = typeof req.query.productionOrderId === 'string' ? req.query.productionOrderId.trim() : '';
-    const stickerPrefix = typeof req.query.stickerPrefix === 'string' ? req.query.stickerPrefix.trim().toUpperCase() : '';
+    const stickerPrefix = typeof req.query.stickerPrefix === 'string' ? req.query.stickerPrefix.trim().toUpperCase().slice(0, 6) : '';
 
     if (!rawOrderId) {
       return res.json({
@@ -445,47 +525,20 @@ router.get('/next-roll-number', async (req, res) => {
       });
     }
 
-    // Match both orderNumber and ProductionOrder.id so legacy/ID-keyed entries count cleanly
-    const matchedOrder = await prisma.productionOrder.findFirst({
-      where: {
-        OR: [
-          { orderNumber: { equals: rawOrderId, mode: 'insensitive' } },
-          { id: rawOrderId }
-        ]
-      },
-      select: { id: true, orderNumber: true }
-    });
-
-    const candidateKeys = Array.from(
-      new Set([rawOrderId, matchedOrder?.orderNumber, matchedOrder?.id].filter((v): v is string => Boolean(v && v.trim())))
-    );
-
-    const existingRows = await prisma.weighmentLedgerEntry.findMany({
-      where: {
-        OR: candidateKeys.map((key) => ({
-          productionOrderId: { equals: key, mode: 'insensitive' }
-        }))
-      },
-      select: {
-        manualSuffix: true,
-        rollStickerCode: true
-      }
-    });
-
+    const resolved = await resolveOrderRollStats([rawOrderId]);
+    let canonical = rawOrderId;
+    let existingCount = 0;
     let maxSuffix = 0;
-    for (const row of existingRows) {
-      const parsedManual = row.manualSuffix ? parseInt(String(row.manualSuffix).replace(/\D+/g, ''), 10) : NaN;
-      if (!Number.isNaN(parsedManual) && parsedManual > maxSuffix) {
-        maxSuffix = parsedManual;
-      } else if (row.rollStickerCode && row.rollStickerCode.length > 6) {
-        const trailing = parseInt(row.rollStickerCode.slice(6).replace(/\D+/g, ''), 10);
-        if (!Number.isNaN(trailing) && trailing > maxSuffix) {
-          maxSuffix = trailing;
-        }
+
+    if (resolved && !(resolved instanceof Map)) {
+      canonical = resolved.inputToCanonical.get(rawOrderId.toUpperCase()) || rawOrderId;
+      const bucket = resolved.stats.get(canonical.toUpperCase());
+      if (bucket) {
+        existingCount = bucket.existingCount;
+        maxSuffix = bucket.maxSuffix;
       }
     }
 
-    const existingCount = existingRows.length;
     const orderNextRollNo = Math.max(existingCount, maxSuffix) + 1;
     let nextRollNo = orderNextRollNo;
 
@@ -505,7 +558,7 @@ router.get('/next-roll-number', async (req, res) => {
 
     return res.json({
       success: true,
-      productionOrderId: matchedOrder?.orderNumber || rawOrderId,
+      productionOrderId: canonical,
       existingCount,
       maxSuffix,
       orderNextRollNo,
@@ -513,6 +566,56 @@ router.get('/next-roll-number', async (req, res) => {
     });
   } catch (error: any) {
     console.error('Error computing next roll number:', error);
+    return res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// POST /api/weighment-ledger/order-roll-counters - Batch lookup starting roll numbers for bulk upload preview
+router.post('/order-roll-counters', async (req, res) => {
+  try {
+    const orderIds: string[] = Array.isArray(req.body?.productionOrderIds) ? req.body.productionOrderIds : [];
+    const prefixes: string[] = Array.isArray(req.body?.stickerPrefixes)
+      ? Array.from(new Set(req.body.stickerPrefixes.map((p: any) => String(p || '').trim().toUpperCase().slice(0, 6)).filter(Boolean)))
+      : [];
+
+    const counters: Record<string, { productionOrderId: string; existingCount: number; maxSuffix: number; orderNextRollNo: number }> = {};
+
+    if (orderIds.length > 0) {
+      const resolved = await resolveOrderRollStats(orderIds);
+      if (resolved && !(resolved instanceof Map)) {
+        for (const raw of orderIds) {
+          const clean = String(raw || '').trim();
+          if (!clean) continue;
+          const canonical = resolved.inputToCanonical.get(clean.toUpperCase()) || clean;
+          const bucket = resolved.stats.get(canonical.toUpperCase());
+          const existingCount = bucket?.existingCount || 0;
+          const maxSuffix = bucket?.maxSuffix || 0;
+          counters[clean] = {
+            productionOrderId: canonical,
+            existingCount,
+            maxSuffix,
+            orderNextRollNo: Math.max(existingCount, maxSuffix) + 1
+          };
+        }
+      }
+    }
+
+    let usedStickerCodes: string[] = [];
+    if (prefixes.length > 0) {
+      const prefixRows = await prisma.weighmentLedgerEntry.findMany({
+        where: {
+          OR: prefixes.map((prefix) => ({
+            rollStickerCode: { startsWith: prefix, mode: 'insensitive' }
+          }))
+        },
+        select: { rollStickerCode: true }
+      });
+      usedStickerCodes = prefixRows.map((r) => String(r.rollStickerCode || '').toUpperCase());
+    }
+
+    return res.json({ success: true, counters, usedStickerCodes });
+  } catch (error: any) {
+    console.error('Error resolving batch order roll counters:', error);
     return res.status(500).json({ success: false, message: error.message });
   }
 });
@@ -553,7 +656,7 @@ router.patch('/assign-order', async (req, res) => {
   }
 });
 
-// POST /api/weighment-ledger/bulk - Bulk add weighment entries from daily production upload
+// POST /api/weighment-ledger/bulk - Bulk add weighment entries with required PO & per-order auto-increment
 router.post('/bulk', async (req, res) => {
   try {
     const { entries } = req.body;
@@ -561,32 +664,119 @@ router.post('/bulk', async (req, res) => {
       return res.status(400).json({ success: false, message: 'No entries provided for bulk upload.' });
     }
 
-    const formattedData = entries.map((item: any) => ({
-      rollStickerCode: String(item.rollStickerCode || `ROL-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`).toUpperCase(),
-      ginningStickerCode: String(item.ginningStickerCode || item.rollStickerCode || ''),
-      productionOrderId: item.productionOrderId || null,
-      machineNo: item.machineNo || item.machineCode || (
-        String(item.rollStickerCode || '').toUpperCase().startsWith('D') ? 'EXT-04' :
-        String(item.rollStickerCode || '').toUpperCase().startsWith('C') ? 'EXT-03' :
-        String(item.rollStickerCode || '').toUpperCase().startsWith('B') ? 'EXT-02' :
-        'EXT-01'
-      ),
-      productName: item.productName || item.finishedGoodName || 'PET Strap Roll',
-      sizeDimensions: item.sizeDimensions || item.finishedGoodSku || '',
-      color: item.color || 'Green',
-      rollGrade: item.rollGrade || 'GRADE_A',
-      grossWeightKg: Number(item.grossWeightKg) || 0,
-      tareWeightKg: Number(item.tareWeightKg) || 0,
-      actualNetWeightKg: Number(item.actualNetWeightKg) || 0,
-      billedWeightKg: Number(item.billedWeightKg) || 0,
-      giveawayWeightKg: Number(item.giveawayWeightKg) || 0,
-      strapLengthMeters: Number(item.strapLengthMeters) || 1000,
-      shift: String(item.shift || 'D').toUpperCase().charAt(0) || 'D',
-      manualSuffix: item.manualSuffix ? String(item.manualSuffix) : null,
-      operatorName: item.operatorName || 'Plant Operator',
-      notes: item.notes || '',
-      createdAt: item.createdAt ? new Date(item.createdAt) : new Date()
-    }));
+    // 1. Validate that every row carries a non-empty Production Order ID
+    const missingPoIdx = entries.findIndex((item: any) => {
+      const po = String(item?.productionOrderId || item?.productionOrderNo || '').trim();
+      return !po || po.toUpperCase() === 'PLANT STOCK';
+    });
+    if (missingPoIdx !== -1) {
+      return res.status(400).json({
+        success: false,
+        message: `Production Order ID is required for all rolls in Bulk Upload (missing at row #${missingPoIdx + 1}).`
+      });
+    }
+
+    // 2. Load existing per-order roll counters and used sticker prefixes from PostgreSQL
+    const orderIdsInBatch = entries.map((item: any) => String(item.productionOrderId || item.productionOrderNo).trim());
+    const resolved = await resolveOrderRollStats(orderIdsInBatch);
+    const orderMaxCounter = new Map<string, number>();
+    const inputToCanonical = resolved && !(resolved instanceof Map) ? resolved.inputToCanonical : new Map<string, string>();
+    if (resolved && !(resolved instanceof Map)) {
+      for (const [keyUpper, stat] of resolved.stats.entries()) {
+        orderMaxCounter.set(keyUpper, Math.max(stat.existingCount, stat.maxSuffix));
+      }
+    }
+
+    const prefixes = Array.from(
+      new Set(
+        entries
+          .map((item: any) => String(item.rollStickerCode || '').trim().toUpperCase().slice(0, 6))
+          .filter((p: string) => p.length >= 6)
+      )
+    );
+    const existingStickerRows =
+      prefixes.length > 0
+        ? await prisma.weighmentLedgerEntry.findMany({
+            where: {
+              OR: prefixes.map((prefix) => ({
+                rollStickerCode: { startsWith: prefix, mode: 'insensitive' }
+              }))
+            },
+            select: { rollStickerCode: true }
+          })
+        : [];
+    const usedStickerCodes = new Set(existingStickerRows.map((r) => String(r.rollStickerCode || '').toUpperCase()));
+
+    // 3. Assign server-verified auto-incrementing roll numbers per Production Order
+    const formattedData = entries.map((item: any) => {
+      const rawPo = String(item.productionOrderId || item.productionOrderNo).trim();
+      const canonicalPo = inputToCanonical.get(rawPo.toUpperCase()) || rawPo;
+      const poKey = canonicalPo.toUpperCase();
+
+      let nextRollNo = (orderMaxCounter.get(poKey) || 0) + 1;
+      const rawCode = String(item.rollStickerCode || '').trim().toUpperCase();
+      const prefix6 = rawCode.length >= 6 ? rawCode.slice(0, 6) : `ROL${String(Date.now()).slice(-3)}`;
+
+      while (usedStickerCodes.has(`${prefix6}${nextRollNo}`)) {
+        nextRollNo += 1;
+      }
+
+      const finalRollCode = `${prefix6}${nextRollNo}`;
+      usedStickerCodes.add(finalRollCode);
+      orderMaxCounter.set(poKey, nextRollNo);
+
+      const rawGinning = String(item.ginningStickerCode || '').trim().toUpperCase();
+      const finalGinningCode =
+        rawGinning.length >= 12 ? `${rawGinning.slice(0, 12)}${nextRollNo}` : finalRollCode;
+
+      const grossWeightKg = Number(item.grossWeightKg) || 0;
+      const tareWeightKg = Number(item.tareWeightKg) || 0;
+      const actualNetWeightKg =
+        item.actualNetWeightKg !== undefined
+          ? Number(item.actualNetWeightKg) || 0
+          : Number(Math.max(0, grossWeightKg - tareWeightKg).toFixed(2));
+      const billedWeightKg = Number(item.billedWeightKg) || 0;
+      const giveawayWeightKg =
+        item.giveawayWeightKg !== undefined
+          ? Number(item.giveawayWeightKg) || 0
+          : Number((actualNetWeightKg - billedWeightKg).toFixed(2));
+
+      return {
+        rollStickerCode: finalRollCode,
+        ginningStickerCode: finalGinningCode,
+        productionOrderId: canonicalPo,
+        machineNo:
+          item.machineNo ||
+          item.machineCode ||
+          (finalRollCode.startsWith('D')
+            ? 'EXT-04'
+            : finalRollCode.startsWith('C')
+            ? 'EXT-03'
+            : finalRollCode.startsWith('B')
+            ? 'EXT-02'
+            : 'EXT-01'),
+        productName: item.productName || item.finishedGoodName || 'PET Strap Roll',
+        sizeDimensions: item.sizeDimensions || item.finishedGoodSku || '',
+        color: item.color || 'Green',
+        rollGrade:
+          item.rollGrade === 'Grade B' || item.rollGrade === 'GRADE_B'
+            ? 'GRADE_B'
+            : item.rollGrade === 'Grade C' || item.rollGrade === 'GRADE_C'
+            ? 'GRADE_C'
+            : 'GRADE_A',
+        grossWeightKg,
+        tareWeightKg,
+        actualNetWeightKg,
+        billedWeightKg,
+        giveawayWeightKg,
+        strapLengthMeters: Number(item.strapLengthMeters) || 1000,
+        shift: String(item.shift || 'D').toUpperCase().charAt(0) === 'N' ? 'N' : 'D',
+        manualSuffix: String(nextRollNo),
+        operatorName: item.operatorName || 'Plant Operator',
+        notes: item.notes || canonicalPo,
+        createdAt: item.createdAt ? new Date(item.createdAt) : new Date()
+      };
+    });
 
     // Auto-create any missing PET Strap sizes in Product Master data
     const createdProductSkus = await ensurePetStrapProductsExist(formattedData);
@@ -603,7 +793,7 @@ router.post('/bulk', async (req, res) => {
       totalCreated += result.count;
     }
 
-    res.json({
+    return res.json({
       success: true,
       count: totalCreated,
       totalReceived: formattedData.length,
@@ -616,7 +806,7 @@ router.post('/bulk', async (req, res) => {
     });
   } catch (error: any) {
     console.error('Error in bulk weighment creation:', error);
-    res.status(500).json({ success: false, message: error.message });
+    return res.status(500).json({ success: false, message: error.message });
   }
 });
 
