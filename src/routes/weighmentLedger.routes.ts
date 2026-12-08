@@ -447,7 +447,6 @@ async function resolveOrderRollStats(rawOrderIds: string[]) {
     select: { id: true, orderNumber: true }
   });
 
-  const inputToCanonical = new Map<string, string>();
   const allCandidateKeys = new Set<string>();
 
   for (const input of cleaned) {
