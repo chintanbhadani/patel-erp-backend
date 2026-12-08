@@ -428,6 +428,95 @@ router.get('/order-summary', async (_req, res) => {
   }
 });
 
+// GET /api/weighment-ledger/next-roll-number - Auto-increment roll suffix per Production Order
+router.get('/next-roll-number', async (req, res) => {
+  try {
+    const rawOrderId = typeof req.query.productionOrderId === 'string' ? req.query.productionOrderId.trim() : '';
+    const stickerPrefix = typeof req.query.stickerPrefix === 'string' ? req.query.stickerPrefix.trim().toUpperCase() : '';
+
+    if (!rawOrderId) {
+      return res.json({
+        success: true,
+        productionOrderId: '',
+        existingCount: 0,
+        maxSuffix: 0,
+        orderNextRollNo: 1,
+        nextRollNo: 1
+      });
+    }
+
+    // Match both orderNumber and ProductionOrder.id so legacy/ID-keyed entries count cleanly
+    const matchedOrder = await prisma.productionOrder.findFirst({
+      where: {
+        OR: [
+          { orderNumber: { equals: rawOrderId, mode: 'insensitive' } },
+          { id: rawOrderId }
+        ]
+      },
+      select: { id: true, orderNumber: true }
+    });
+
+    const candidateKeys = Array.from(
+      new Set([rawOrderId, matchedOrder?.orderNumber, matchedOrder?.id].filter((v): v is string => Boolean(v && v.trim())))
+    );
+
+    const existingRows = await prisma.weighmentLedgerEntry.findMany({
+      where: {
+        OR: candidateKeys.map((key) => ({
+          productionOrderId: { equals: key, mode: 'insensitive' }
+        }))
+      },
+      select: {
+        manualSuffix: true,
+        rollStickerCode: true
+      }
+    });
+
+    let maxSuffix = 0;
+    for (const row of existingRows) {
+      const parsedManual = row.manualSuffix ? parseInt(String(row.manualSuffix).replace(/\D+/g, ''), 10) : NaN;
+      if (!Number.isNaN(parsedManual) && parsedManual > maxSuffix) {
+        maxSuffix = parsedManual;
+      } else if (row.rollStickerCode && row.rollStickerCode.length > 6) {
+        const trailing = parseInt(row.rollStickerCode.slice(6).replace(/\D+/g, ''), 10);
+        if (!Number.isNaN(trailing) && trailing > maxSuffix) {
+          maxSuffix = trailing;
+        }
+      }
+    }
+
+    const existingCount = existingRows.length;
+    const orderNextRollNo = Math.max(existingCount, maxSuffix) + 1;
+    let nextRollNo = orderNextRollNo;
+
+    // Ensure unique rollStickerCode if a prefix collision exists for the current date/machine/shift
+    if (stickerPrefix) {
+      const prefixRows = await prisma.weighmentLedgerEntry.findMany({
+        where: {
+          rollStickerCode: { startsWith: stickerPrefix, mode: 'insensitive' }
+        },
+        select: { rollStickerCode: true }
+      });
+      const usedCodes = new Set(prefixRows.map((r) => String(r.rollStickerCode || '').toUpperCase()));
+      while (usedCodes.has(`${stickerPrefix}${nextRollNo}`)) {
+        nextRollNo += 1;
+      }
+    }
+
+    return res.json({
+      success: true,
+      productionOrderId: matchedOrder?.orderNumber || rawOrderId,
+      existingCount,
+      maxSuffix,
+      orderNextRollNo,
+      nextRollNo
+    });
+  } catch (error: any) {
+    console.error('Error computing next roll number:', error);
+    return res.status(500).json({ success: false, message: error.message });
+  }
+});
+
 // PATCH /api/weighment-ledger/assign-order - Assign or clear Production Order ID on one or many rolls
 router.patch('/assign-order', async (req, res) => {
   try {
