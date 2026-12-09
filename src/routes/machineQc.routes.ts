@@ -401,6 +401,7 @@ router.post('/reports', async (req: Request, res: Response) => {
       date, // YYYY-MM-DD
       shift, // "DAY" | "NIGHT"
       machineNo, // "A" | "EXT-01" | "Machine A"
+      productionOrderId,
       productName, // "70% RECYCLED PLASTIC CONTENT PET STRAP"
       batchNo, // "A26IYD70"
       strapSize, // "19.00 X 1.00 mm"
@@ -458,6 +459,7 @@ router.post('/reports', async (req: Request, res: Response) => {
         shift: shift === 'NIGHT' ? Shift.NIGHT : Shift.DAY,
         machineNo: machineInfo.code,
         machineLetter: machineInfo.letter,
+        productionOrderId: productionOrderId ? String(productionOrderId).trim() : null,
         productName: productName ? String(productName).trim() : 'PET STRAP',
         batchNo: batchNo ? String(batchNo).trim() : null,
         strapSize: strapSize ? String(strapSize).trim() : (req.body.size ? String(req.body.size).trim() : '19.00 X 1.00 mm'),
@@ -526,6 +528,7 @@ router.post('/bulk-upload', async (req: Request, res: Response) => {
           shift: item.shift === 'NIGHT' ? Shift.NIGHT : Shift.DAY,
           machineNo: machineInfo.code,
           machineLetter: machineInfo.letter,
+          productionOrderId: item.productionOrderId ? String(item.productionOrderId).trim() : null,
           productName: item.productName || 'PET STRAP',
           batchNo: item.batchNo || null,
           strapSize: item.strapSize || '19.00 X 1.00 mm',

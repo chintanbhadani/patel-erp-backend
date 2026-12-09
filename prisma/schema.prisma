@@ -761,6 +761,8 @@ model ProductionOrderItem {
   stockEntryId            String?
   actualProducedQty       Float?
   destinationBin          String?
+  bomId                   String?
+  bomNumber               String?
   createdAt               DateTime        @default(now())
   updatedAt               DateTime        @updatedAt
 }
@@ -905,26 +907,31 @@ model DailyAncillaryEntry {
 }
 
 model RawMaterialFeedingLog {
-  id              String                    @id @default(uuid())
-  date            DateTime
-  shift           Shift                     @default(DAY)
-  machineNo       String
-  machineLetter   String                    @default("A")
-  productName     String?
-  batchNo         String?
-  strapSize       String?
-  supervisorName  String?
-  remarks         String?
-  totalFeedingKg  Decimal                   @default(0) @db.Decimal(12, 2)
+  id                 String                    @id @default(uuid())
+  date               DateTime
+  shift              Shift                     @default(DAY)
+  machineNo          String
+  machineLetter      String                    @default("A")
+  productionOrderId  String?
+  productName        String?
+  batchNo            String?
+  strapSize          String?
+  supervisorName     String?
+  remarks            String?
+  totalFeedingKg     Decimal                   @default(0) @db.Decimal(12, 2)
+  regrindableScrapKg Decimal?                  @default(0) @db.Decimal(10, 2)
+  nonReusableWasteKg Decimal?                  @default(0) @db.Decimal(10, 2)
+  wastageReason      String?
 
-  items           RawMaterialFeedingItem[]
+  items              RawMaterialFeedingItem[]
 
-  createdAt       DateTime                  @default(now())
-  updatedAt       DateTime                  @updatedAt
+  createdAt          DateTime                  @default(now())
+  updatedAt          DateTime                  @updatedAt
 
   @@index([date])
   @@index([machineLetter])
   @@index([date, machineLetter, shift])
+  @@index([productionOrderId])
 }
 
 model RawMaterialFeedingItem {
@@ -946,31 +953,33 @@ model RawMaterialFeedingItem {
 }
 
 model MachineQcReport {
-  id              String             @id @default(uuid())
-  date            DateTime
-  shift           Shift              @default(DAY)
-  machineNo       String
-  machineLetter   String             @default("A")
-  productName     String?
-  batchNo         String?
-  strapSize       String?
-  color           String?
-  operatorName    String?
-  inspectorName   String?
-  weightKg        Decimal?           @db.Decimal(10, 2)
-  surfaceType     String?            @default("Plain") // Plain or Embossed
-  status          String             @default("PASSED") // PASSED, CONDITIONAL, REJECTED
-  remarks         String?
+  id                String             @id @default(uuid())
+  date              DateTime
+  shift             Shift              @default(DAY)
+  machineNo         String
+  machineLetter     String             @default("A")
+  productionOrderId String?
+  productName       String?
+  batchNo           String?
+  strapSize         String?
+  color             String?
+  operatorName      String?
+  inspectorName     String?
+  weightKg          Decimal?           @db.Decimal(10, 2)
+  surfaceType       String?            @default("Plain") // Plain or Embossed
+  status            String             @default("PASSED") // PASSED, CONDITIONAL, REJECTED
+  remarks           String?
 
-  readings        MachineQcReading[]
+  readings          MachineQcReading[]
 
-  createdAt       DateTime           @default(now())
-  updatedAt       DateTime           @updatedAt
+  createdAt         DateTime           @default(now())
+  updatedAt         DateTime           @updatedAt
 
   @@index([date])
   @@index([machineLetter])
   @@index([date, machineLetter, shift])
   @@index([batchNo])
+  @@index([productionOrderId])
 }
 
 model MachineQcReading {
@@ -997,27 +1006,74 @@ model MachineQcReading {
 }
 
 model GrinderLogEntry {
-  id              String    @id @default(uuid())
-  date            DateTime
-  vendorOrTitle   String    @default("GRINDER FLAKES")
-  sno             Int?
-  bagCount        Int?
-  bagWeightKg     Decimal?  @default(25.0) @db.Decimal(8, 2)
-  totalKg         Decimal   @db.Decimal(10, 2) // Total ground flakes produced
-  bhukiKg         Decimal?  @db.Decimal(8, 2) // Bhuki / Dust
-  rooKg           Decimal?  @db.Decimal(8, 2) // Roo / Fluff
-  pavdarKg        Decimal?  @db.Decimal(8, 2) // Pavdar / Powder
-  wastePct        Decimal?  @db.Decimal(6, 2) // PERCENTA (% loss/waste)
-  plantWeightKg   Decimal?  @db.Decimal(10, 2) // PLANT WE (Weight fed into plant)
-  isOffDay        Boolean   @default(false)
-  remarks         String?
-  sourceBatch     String?
+  id                String    @id @default(uuid())
+  date              DateTime
+  vendorOrTitle     String    @default("GRINDER FLAKES")
+  sno               Int?
+  bagCount          Int?
+  bagWeightKg       Decimal?  @default(25.0) @db.Decimal(8, 2)
+  totalKg           Decimal   @db.Decimal(10, 2) // Total ground flakes produced
+  bhukiKg           Decimal?  @db.Decimal(8, 2) // Bhuki / Dust
+  rooKg             Decimal?  @db.Decimal(8, 2) // Roo / Fluff
+  pavdarKg          Decimal?  @db.Decimal(8, 2) // Pavdar / Powder
+  wastePct          Decimal?  @db.Decimal(6, 2) // PERCENTA (% loss/waste)
+  plantWeightKg     Decimal?  @db.Decimal(10, 2) // PLANT WE (Weight fed into plant)
+  productionOrderId String?
+  scrapSource       String?   // e.g. 'Machine Technical Issue', 'QC Reject', 'Startup Purge'
+  isOffDay          Boolean   @default(false)
+  remarks           String?
+  sourceBatch       String?
 
-  createdAt       DateTime  @default(now())
-  updatedAt       DateTime  @updatedAt
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
 
   @@index([date])
   @@index([vendorOrTitle])
+  @@index([productionOrderId])
+}
+
+model Bom {
+  id                String    @id @default(uuid())
+  bomNumber         String    @unique
+  productionOrderNo String?
+  orderItemSrNo     Int?
+  customerName      String?
+  finishedGoodId    String?
+  finishedGoodSku   String?
+  finishedGoodName  String
+  batchQuantity     Float     @default(100)
+  uom               String    @default("KG")
+  totalCost         Float     @default(0)
+  costPerUnit       Float     @default(0)
+  remarks           String?
+  imageUrl          String?
+  attachments       Json?
+  tags              Json?
+  status            String    @default("Active")
+  items             BomItem[]
+
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  @@index([productionOrderNo])
+  @@index([finishedGoodSku])
+}
+
+model BomItem {
+  id              String  @id @default(uuid())
+  bomId           String
+  bom             Bom     @relation(fields: [bomId], references: [id], onDelete: Cascade)
+  itemCode        String?
+  itemName        String
+  gradeCode       String? // Optional "F", "V", "G", "M", "E" classification
+  quantity        Float   @default(0)
+  uom             String  @default("KG")
+  unitCost        Float   @default(0)
+  scrapPercentage Float   @default(0)
+  totalCost       Float   @default(0)
+  dimensionText   String?
+
+  @@index([bomId])
 }
 
 

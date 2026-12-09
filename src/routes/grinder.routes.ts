@@ -306,6 +306,8 @@ router.post('/logs', async (req: Request, res: Response) => {
       pavdarKg,
       wastePct,
       plantWeightKg,
+      productionOrderId,
+      scrapSource,
       isOffDay,
       remarks,
       sourceBatch
@@ -331,6 +333,8 @@ router.post('/logs', async (req: Request, res: Response) => {
         pavdarKg: pavdarKg !== undefined && pavdarKg !== '' ? Number(pavdarKg) : null,
         wastePct: wastePct !== undefined && wastePct !== '' ? Number(wastePct) : null,
         plantWeightKg: plantWeightKg !== undefined && plantWeightKg !== '' ? Number(plantWeightKg) : null,
+        productionOrderId: productionOrderId ? String(productionOrderId).trim() : null,
+        scrapSource: scrapSource ? String(scrapSource).trim() : null,
         isOffDay: off,
         remarks: remarks ? String(remarks).trim() : null,
         sourceBatch: sourceBatch ? String(sourceBatch).trim() : null
@@ -363,6 +367,8 @@ router.put('/logs/:id', async (req: Request, res: Response) => {
       pavdarKg,
       wastePct,
       plantWeightKg,
+      productionOrderId,
+      scrapSource,
       isOffDay,
       remarks
     } = req.body;
@@ -383,6 +389,8 @@ router.put('/logs/:id', async (req: Request, res: Response) => {
     if (pavdarKg !== undefined) updateData.pavdarKg = pavdarKg !== '' ? Number(pavdarKg) : null;
     if (wastePct !== undefined) updateData.wastePct = wastePct !== '' ? Number(wastePct) : null;
     if (plantWeightKg !== undefined) updateData.plantWeightKg = plantWeightKg !== '' ? Number(plantWeightKg) : null;
+    if (productionOrderId !== undefined) updateData.productionOrderId = productionOrderId ? String(productionOrderId).trim() : null;
+    if (scrapSource !== undefined) updateData.scrapSource = scrapSource ? String(scrapSource).trim() : null;
     if (remarks !== undefined) updateData.remarks = remarks ? String(remarks).trim() : null;
 
     const updated = await prisma.grinderLogEntry.update({

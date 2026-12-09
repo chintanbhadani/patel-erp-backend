@@ -749,13 +749,15 @@ router.get('/master-sheet', async (req: Request, res: Response) => {
       completedItemsByDateMap.set(dateStr, list);
     });
 
-    // Index RawMaterialFeedingLog consumption by date string "YYYY-MM-DD" and gradeCode
-    const feedingByDateMap = new Map<string, Record<string, number>>();
+    // Index RawMaterialFeedingLog consumption & extrusion wastage by date string "YYYY-MM-DD"
+    const feedingByDateMap = new Map<string, { F: number; G: number; M: number; E: number; V: number; regrindScrapKg: number; nonReusableWasteKg: number }>();
     allFeedingLogs.forEach(log => {
       const dateStr = toUtcDateStr(log.date);
-      const rec = feedingByDateMap.get(dateStr) || { F: 0, G: 0, M: 0, E: 0, V: 0 };
+      const rec = feedingByDateMap.get(dateStr) || { F: 0, G: 0, M: 0, E: 0, V: 0, regrindScrapKg: 0, nonReusableWasteKg: 0 };
+      rec.regrindScrapKg += Number(log.regrindableScrapKg) || 0;
+      rec.nonReusableWasteKg += Number(log.nonReusableWasteKg) || 0;
       (log.items || []).forEach(it => {
-        const code = (it.gradeCode || '').toUpperCase();
+        const code = (it.gradeCode || '').toUpperCase() as 'F' | 'G' | 'M' | 'E' | 'V';
         if (rec[code] !== undefined) {
           rec[code] += Number(it.totalWeightKg) || 0;
         }
@@ -916,15 +918,18 @@ router.get('/master-sheet', async (req: Request, res: Response) => {
           .toFixed(2)
       );
 
-      // Wastage: DailyPlantLog wastage, or fallback to GrinderLogEntry wastage
-      const burntWaste = plantLog?.wastage ? Number(plantLog.wastage.burntWasteKg) || 0 : 0;
+      // Wastage: DailyPlantLog wastage, or extrusion scrap from RawMaterialFeedingLog (keep Grinder dust separate)
+      const manualBurntWaste = plantLog?.wastage ? Number(plantLog.wastage.burntWasteKg) || 0 : 0;
+      const burntWaste = manualBurntWaste > 0
+        ? manualBurntWaste
+        : (dayFeeding?.nonReusableWasteKg || 0);
       const stockWaste = plantLog?.wastage ? Number(plantLog.wastage.stockWasteKg) || 0 : 0;
       const manualPlantWaste = plantLog?.wastage ? Number(plantLog.wastage.plantWasteKg) || 0 : 0;
       const plantWaste =
         manualPlantWaste > 0
           ? manualPlantWaste
-          : dayGrinder && dayGrinder.wasteKg > 0
-            ? Number(dayGrinder.wasteKg.toFixed(2))
+          : dayFeeding && dayFeeding.regrindScrapKg > 0
+            ? Number(dayFeeding.regrindScrapKg.toFixed(2))
             : 0;
       const dayTotalWaste = Number((burntWaste + stockWaste + plantWaste).toFixed(2));
 

@@ -396,7 +396,8 @@ router.get('/analytics', async (req: Request, res: Response) => {
       const m = overallMachines[mKey];
       const feedingKg = Number(m.totalKg.toFixed(1));
       const productionKg = Number(m.productionKg.toFixed(1));
-      const wastageKg = Number(m.wastageKg.toFixed(1));
+      // Period-level mass balance (avoids multi-day false 100% wastage when feeding & weighing fall on different dates)
+      const wastageKg = feedingKg > 0 ? Number(Math.max(0, feedingKg - productionKg).toFixed(1)) : 0;
       return {
         totalKg: feedingKg,
         feedingKg,
@@ -418,6 +419,11 @@ router.get('/analytics', async (req: Request, res: Response) => {
       D: buildMachineSummary('D')
     };
 
+    const resolvedPeriodWastageKg =
+      totalPeriodConsumedKg > 0
+        ? Number(Math.max(0, totalPeriodConsumedKg - totalPeriodProductionKg).toFixed(1))
+        : 0;
+
     // Compute grade totals and percentages
     const gradeShares = {
       F: { name: 'Flakes (F)', desc: '100% Recycled PET Bottle Flakes', totalKg: Number(overallGrades.F.toFixed(1)), pct: totalPeriodConsumedKg > 0 ? Number(((overallGrades.F / totalPeriodConsumedKg) * 100).toFixed(1)) : 0, color: '#10b981' },
@@ -437,8 +443,8 @@ router.get('/analytics', async (req: Request, res: Response) => {
       summary: {
         totalConsumedKg: Number(totalPeriodConsumedKg.toFixed(1)),
         totalProductionKg: Number(totalPeriodProductionKg.toFixed(1)),
-        totalWastageKg: Number(totalPeriodWastageKg.toFixed(1)),
-        wastagePct: totalPeriodConsumedKg > 0 ? Number(((totalPeriodWastageKg / totalPeriodConsumedKg) * 100).toFixed(1)) : 0,
+        totalWastageKg: resolvedPeriodWastageKg,
+        wastagePct: totalPeriodConsumedKg > 0 ? Number(((resolvedPeriodWastageKg / totalPeriodConsumedKg) * 100).toFixed(1)) : 0,
         dailyAverageKg,
         machineShares,
         gradeShares
@@ -519,11 +525,15 @@ function buildFeedingLogData(payload: any) {
     date,
     shift,
     machineNo,
+    productionOrderId,
     productName,
     batchNo,
     strapSize,
     supervisorName,
     remarks,
+    regrindableScrapKg,
+    nonReusableWasteKg,
+    wastageReason,
     items
   } = payload || {};
 
@@ -533,6 +543,12 @@ function buildFeedingLogData(payload: any) {
 
   const machineInfo = normalizeMachine(machineNo);
   const logDate = parseFeedingLogDate(String(date));
+  const remarksPoMatch = String(remarks || '').match(/\b(?:PO|PSPL\/PO)[\/\-][A-Z0-9\-\/]+\b/i);
+  const resolvedPo = productionOrderId
+    ? String(productionOrderId).trim()
+    : remarksPoMatch
+    ? remarksPoMatch[0].toUpperCase()
+    : null;
 
   const feedingItems = (items || []).map((item: any) => {
     const bagCount = parseInt(item.bagCount, 10) || 0;
@@ -558,12 +574,16 @@ function buildFeedingLogData(payload: any) {
     shift: String(shift || '').toUpperCase().startsWith('N') ? Shift.NIGHT : Shift.DAY,
     machineNo: machineInfo.code,
     machineLetter: machineInfo.letter,
+    productionOrderId: resolvedPo && resolvedPo.toUpperCase() !== 'PLANT STOCK' ? resolvedPo : null,
     productName: productName || null,
     batchNo: batchNo || null,
     strapSize: strapSize || null,
     supervisorName: supervisorName || null,
     remarks: remarks || null,
     totalFeedingKg,
+    regrindableScrapKg: regrindableScrapKg !== undefined && regrindableScrapKg !== '' ? Number(regrindableScrapKg) : 0,
+    nonReusableWasteKg: nonReusableWasteKg !== undefined && nonReusableWasteKg !== '' ? Number(nonReusableWasteKg) : 0,
+    wastageReason: wastageReason ? String(wastageReason).trim() : null,
     items: {
       create: feedingItems
     }
